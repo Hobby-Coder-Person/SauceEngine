@@ -26,6 +26,7 @@
 
 #define RECAST_BRUSH_MASK	(CONTENTS_SOLID|CONTENTS_MOVEABLE|CONTENTS_WINDOW|CONTENTS_MONSTERCLIP|CONTENTS_GRATE)
 #define RECAST_BRUSH_SKIP	(CONTENTS_WATER|CONTENTS_SLIME)
+#define RECAST_DISP_QUERY_PAD	512.0f	// > longest displacement triangle edge
 
 //-----------------------------------------------------------------------------
 // Appends one Source-space triangle, oriented so that its geometric normal
@@ -177,9 +178,19 @@ int CRecastGeomCollector::CollectDisplacements( const Vector &mins, const Vector
 	if ( !enginetrace || !physcollision )
 		return 0;
 
-	CPhysCollide *pCollide = enginetrace->GetCollidableFromDisplacementsInAABB( mins, maxs );
+	// The engine keeps a displacement triangle only when one of its
+	// vertices is inside the box, so widen the query by more than the
+	// longest displacement triangle edge (Recast clips to the tile anyway).
+	const Vector vPad( RECAST_DISP_QUERY_PAD, RECAST_DISP_QUERY_PAD, 0.0f );
+	CPhysCollide *pCollide = enginetrace->GetCollidableFromDisplacementsInAABB( mins - vPad, maxs + vPad );
 	if ( !pCollide )
+	{
+		// NULL means either no displacements here or the 65535 triangle cap was hit
+		// (developer 2 only: empty tiles are common).
+		DevWarning( 2, "[Recast] no displacement collide for (%.0f %.0f %.0f)-(%.0f %.0f %.0f) (none present, or over the 65535 triangle cap)\n",
+			mins.x, mins.y, mins.z, maxs.x, maxs.y, maxs.z );
 		return 0;
+	}
 
 	int nAdded = 0;
 	Vector *pVerts = NULL;
@@ -234,40 +245,51 @@ void CRecastGeomCollector::CacheStaticProps()
 		{
 			for ( int s = 0; s < pVCollide->solidCount; ++s )
 			{
-				Vector *pVerts = NULL;
-				int nVerts = physcollision->CreateDebugMesh( pVCollide->solids[s], &pVerts );
-				if ( nVerts < 3 )
-				{
-					physcollision->DestroyDebugMesh( nVerts, pVerts );
+				// A solid can be a compound of several convex pieces (stairs,
+				// arches...). Orient each triangle away from the centroid of
+				// its own convex piece, which is exact for convex hulls.
+				ICollisionQuery *pQuery = physcollision->CreateQueryModel( pVCollide->solids[s] );
+				if ( !pQuery )
 					continue;
-				}
 
-				// Convex solid: orient every face away from the centroid.
-				Vector center( 0, 0, 0 );
-				for ( int v = 0; v < nVerts; ++v )
-					center += pVerts[v];
-				center /= (float)nVerts;
-
-				for ( int v = 0; v + 2 < nVerts; v += 3 )
+				for ( int cvx = 0; cvx < pQuery->ConvexCount(); ++cvx )
 				{
-					Vector a = pVerts[v], b = pVerts[v + 1], c = pVerts[v + 2];
-					Vector n = CrossProduct( b - a, c - a );
-					if ( DotProduct( n, ( a + b + c ) * ( 1.0f / 3.0f ) - center ) < 0.0f )
-						V_swap( b, c );
+					const int nTris = pQuery->TriangleCount( cvx );
+					if ( nTris <= 0 )
+						continue;
 
-					Vector w[3];
-					VectorTransform( a, xform, w[0] );
-					VectorTransform( b, xform, w[1] );
-					VectorTransform( c, xform, w[2] );
-					for ( int k = 0; k < 3; ++k )
+					Vector center( 0, 0, 0 );
+					for ( int t = 0; t < nTris; ++t )
 					{
-						m_PropVerts.AddToTail( w[k] );
-						VectorMin( mesh.mins, w[k], mesh.mins );
-						VectorMax( mesh.maxs, w[k], mesh.maxs );
+						Vector tv[3];
+						pQuery->GetTriangleVerts( cvx, t, tv );
+						center += tv[0] + tv[1] + tv[2];
 					}
-					mesh.numVerts += 3;
+					center /= (float)( nTris * 3 );
+
+					for ( int t = 0; t < nTris; ++t )
+					{
+						Vector tv[3];
+						pQuery->GetTriangleVerts( cvx, t, tv );
+						Vector a = tv[0], b = tv[1], c = tv[2];
+						Vector n = CrossProduct( b - a, c - a );
+						if ( DotProduct( n, ( a + b + c ) * ( 1.0f / 3.0f ) - center ) < 0.0f )
+							V_swap( b, c );
+
+						Vector w[3];
+						VectorTransform( a, xform, w[0] );
+						VectorTransform( b, xform, w[1] );
+						VectorTransform( c, xform, w[2] );
+						for ( int k = 0; k < 3; ++k )
+						{
+							m_PropVerts.AddToTail( w[k] );
+							VectorMin( mesh.mins, w[k], mesh.mins );
+							VectorMax( mesh.maxs, w[k], mesh.maxs );
+						}
+						mesh.numVerts += 3;
+					}
 				}
-				physcollision->DestroyDebugMesh( nVerts, pVerts );
+				physcollision->DestroyQueryModel( pQuery );
 			}
 		}
 		else if ( solid == SOLID_BBOX || solid == SOLID_OBB || solid == SOLID_OBB_YAW || solid == SOLID_VPHYSICS )

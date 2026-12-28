@@ -33,11 +33,12 @@ NPC navigation, server monitoring and a set of performance fixes.
 - `game/server/recast/` builds a tiled navmesh from world brushes,
   displacements and static props. It saves the mesh to `maps/<map>.rcnav` and
   loads it again when the level loads.
-- NPCs fall back to the navmesh when a map has no node graph, or when the
-  node route fails. `ai_use_recast` controls this:
+- By default NPCs use the navmesh only on maps that have no node graph, so
+  maps that ship one keep stock behaviour. `ai_use_recast` controls this:
   - `0`: off
-  - `1`: fallback (default)
-  - `2`: prefer the navmesh
+  - `1`: only on maps without a node graph (default)
+  - `2`: also when a node route fails
+  - `3`: prefer the navmesh
 - Commands and settings: `recast_build`, `recast_save`, `recast_load`,
   `recast_clear`, `recast_testpath`, `recast_debug 0/1/2`, `recast_autobuild`.
 

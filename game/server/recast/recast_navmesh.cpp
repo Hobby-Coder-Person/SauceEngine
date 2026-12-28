@@ -15,6 +15,7 @@
 #include "filesystem.h"
 #include "tier1/checksum_crc.h"
 #include "ndebugoverlay.h"
+#include "world.h"
 
 // memdbgon must be the last include file in a .cpp file!!!
 #include "tier0/memdbgon.h"
@@ -149,7 +150,25 @@ unsigned int CRecastNavMesh::ComputeMapCRC()
 		CRC32_ProcessBuffer( &crc, pszEnts, V_strlen( pszEnts ) );
 	const char *pszMap = STRING( gpGlobals->mapname );
 	if ( pszMap )
+	{
 		CRC32_ProcessBuffer( &crc, pszMap, V_strlen( pszMap ) );
+
+		// BSP identity beyond the entity lump: file size (cheap stat) and the
+		// world bounds. File time is deliberately not used so a copied or
+		// reinstalled map keeps its navmesh.
+		char szBsp[MAX_PATH];
+		V_snprintf( szBsp, sizeof( szBsp ), "maps/%s.bsp", pszMap );
+		unsigned int nBspSize = filesystem ? filesystem->Size( szBsp, "GAME" ) : 0;
+		CRC32_ProcessBuffer( &crc, &nBspSize, sizeof( nBspSize ) );
+	}
+	CWorld *pWorld = GetWorldEntity();
+	if ( pWorld )
+	{
+		Vector vMins, vMaxs;
+		pWorld->GetWorldBounds( vMins, vMaxs );
+		CRC32_ProcessBuffer( &crc, &vMins, sizeof( vMins ) );
+		CRC32_ProcessBuffer( &crc, &vMaxs, sizeof( vMaxs ) );
+	}
 	CRC32_Final( &crc );
 	return (unsigned int)crc;
 }
@@ -157,6 +176,42 @@ unsigned int CRecastNavMesh::ComputeMapCRC()
 void CRecastNavMesh::GetDefaultFileName( char *pszOut, int nOutLen ) const
 {
 	V_snprintf( pszOut, nOutLen, "maps/%s.rcnav", STRING( gpGlobals->mapname ) );
+}
+
+bool CRecastNavMesh::ResolveFileName( const char *pszFile, char *pszOut, int nOutLen ) const
+{
+	if ( !pszFile || !pszFile[0] )
+	{
+		GetDefaultFileName( pszOut, nOutLen );
+		return true;
+	}
+
+	if ( V_strstr( pszFile, ".." ) || strchr( pszFile, ':' ) || V_IsAbsolutePath( pszFile ) ||
+		pszFile[0] == '/' || pszFile[0] == '\\' )
+	{
+		Warning( "[Recast] invalid navmesh file name '%s' (must be relative, inside maps/)\n", pszFile );
+		return false;
+	}
+
+	char szName[MAX_PATH];
+	V_strncpy( szName, pszFile, sizeof( szName ) );
+	V_FixSlashes( szName, '/' );
+
+	// Drop an explicit "maps/" prefix and any extension; both are forced below.
+	const char *pszName = szName;
+	if ( !V_strnicmp( pszName, "maps/", 5 ) )
+		pszName += 5;
+
+	char szBase[MAX_PATH];
+	V_StripExtension( pszName, szBase, sizeof( szBase ) );
+	if ( !szBase[0] )
+	{
+		Warning( "[Recast] invalid navmesh file name '%s'\n", pszFile );
+		return false;
+	}
+
+	V_snprintf( pszOut, nOutLen, "maps/%s.rcnav", szBase );
+	return true;
 }
 
 bool CRecastNavMesh::Build()
@@ -196,11 +251,9 @@ bool CRecastNavMesh::Save( const char *pszFile ) const
 	}
 
 	char szPath[MAX_PATH];
-	if ( !pszFile || !pszFile[0] )
-	{
-		GetDefaultFileName( szPath, sizeof( szPath ) );
-		pszFile = szPath;
-	}
+	if ( !ResolveFileName( pszFile, szPath, sizeof( szPath ) ) )
+		return false;
+	pszFile = szPath;
 
 	const dtNavMesh *pMesh = m_pNavMesh;
 
@@ -244,16 +297,152 @@ bool CRecastNavMesh::Save( const char *pszFile ) const
 	return true;
 }
 
+//-----------------------------------------------------------------------------
+// .rcnav validation. The file comes from disk (possibly a downloaded map
+// package), so nothing in it is trusted before Detour dereferences it.
+//-----------------------------------------------------------------------------
+#define RECAST_MAX_TILE_BYTES	( 64 << 20 )
+#define RECAST_MAX_TILE_COUNT	( 1 << 20 )
+
+static inline bool RecastIsFinite( float f )
+{
+	return IsFinite( f ) && fabsf( f ) < 1.0e7f;
+}
+
+static bool RecastValidateFileHeader( const RecastNavFileHeader_t &hdr )
+{
+	const dtNavMeshParams &mp = hdr.meshParams;
+	for ( int k = 0; k < 3; ++k )
+		if ( !RecastIsFinite( mp.orig[k] ) )
+			return false;
+	if ( !RecastIsFinite( mp.tileWidth ) || mp.tileWidth <= 0.0f || !RecastIsFinite( mp.tileHeight ) || mp.tileHeight <= 0.0f )
+		return false;
+	if ( mp.maxTiles <= 0 || mp.maxTiles > ( 1 << 14 ) || mp.maxPolys <= 0 || mp.maxPolys > ( 1 << 20 ) )
+		return false;
+	if ( hdr.numTiles <= 0 || hdr.numTiles > mp.maxTiles )
+		return false;
+
+	const RecastBuildParams &bp = hdr.buildParams;
+	if ( !RecastIsFinite( bp.agentRadius ) || bp.agentRadius <= 0.0f ||
+		!RecastIsFinite( bp.agentHeight ) || bp.agentHeight <= 0.0f ||
+		!RecastIsFinite( bp.cellSize ) || bp.cellSize <= 0.0f ||
+		!RecastIsFinite( bp.cellHeight ) || bp.cellHeight <= 0.0f )
+		return false;
+	return true;
+}
+
+// Recomputes the tile size exactly like dtCreateNavMeshData()/dtNavMesh::addTile()
+// lay it out, then checks every index Detour follows without bounds checks.
+static bool RecastValidateTileData( const unsigned char *pData, int dataSize, const dtNavMeshParams &mp )
+{
+	if ( dataSize < (int)sizeof( dtMeshHeader ) )
+		return false;
+
+	const dtMeshHeader *h = (const dtMeshHeader *)pData;
+	if ( h->magic != DT_NAVMESH_MAGIC || h->version != DT_NAVMESH_VERSION )
+		return false;
+
+	const int kMax = 1 << 20;
+	if ( h->polyCount <= 0 || h->polyCount > mp.maxPolys || h->vertCount <= 0 || h->vertCount > 0xffff ||
+		h->maxLinkCount < 0 || h->maxLinkCount > kMax || h->detailMeshCount < 0 || h->detailMeshCount > h->polyCount ||
+		h->detailVertCount < 0 || h->detailVertCount > kMax || h->detailTriCount < 0 || h->detailTriCount > kMax ||
+		h->bvNodeCount < 0 || h->bvNodeCount > h->polyCount * 2 || h->offMeshConCount < 0 || h->offMeshConCount > h->polyCount ||
+		h->offMeshBase < 0 || h->offMeshBase > h->polyCount || h->layer < 0 )
+		return false;
+	for ( int k = 0; k < 3; ++k )
+		if ( !RecastIsFinite( h->bmin[k] ) || !RecastIsFinite( h->bmax[k] ) )
+			return false;
+	if ( !RecastIsFinite( h->bvQuantFactor ) )
+		return false;
+
+	const long long headerSize		= dtAlign4( sizeof( dtMeshHeader ) );
+	const long long vertsSize		= dtAlign4( sizeof( float ) * 3 * h->vertCount );
+	const long long polysSize		= dtAlign4( sizeof( dtPoly ) * h->polyCount );
+	const long long linksSize		= dtAlign4( sizeof( dtLink ) * h->maxLinkCount );
+	const long long detailMeshesSize	= dtAlign4( sizeof( dtPolyDetail ) * h->detailMeshCount );
+	const long long detailVertsSize	= dtAlign4( sizeof( float ) * 3 * h->detailVertCount );
+	const long long detailTrisSize	= dtAlign4( sizeof( unsigned char ) * 4 * h->detailTriCount );
+	const long long bvtreeSize		= dtAlign4( sizeof( dtBVNode ) * h->bvNodeCount );
+	const long long offMeshSize		= dtAlign4( sizeof( dtOffMeshConnection ) * h->offMeshConCount );
+	const long long expected = headerSize + vertsSize + polysSize + linksSize + detailMeshesSize +
+		detailVertsSize + detailTrisSize + bvtreeSize + offMeshSize;
+	if ( expected != (long long)dataSize )
+		return false;
+
+	const unsigned char *d = pData + headerSize;
+	const float *verts = (const float *)d;					d += vertsSize;
+	const dtPoly *polys = (const dtPoly *)d;				d += polysSize;
+	d += linksSize;
+	const dtPolyDetail *dmeshes = (const dtPolyDetail *)d;	d += detailMeshesSize;
+	const float *dverts = (const float *)d;				d += detailVertsSize;
+	const unsigned char *dtris = d;							d += detailTrisSize;
+	const dtBVNode *bv = (const dtBVNode *)d;				d += bvtreeSize;
+	const dtOffMeshConnection *offs = (const dtOffMeshConnection *)d;
+
+	for ( int i = 0; i < h->vertCount * 3; ++i )
+		if ( !RecastIsFinite( verts[i] ) )
+			return false;
+
+	for ( int i = 0; i < h->detailVertCount * 3; ++i )
+		if ( !RecastIsFinite( dverts[i] ) )
+			return false;
+
+	for ( int i = 0; i < h->polyCount; ++i )
+	{
+		const dtPoly &p = polys[i];
+		if ( p.vertCount < ( p.getType() == DT_POLYTYPE_OFFMESH_CONNECTION ? 2 : 3 ) || p.vertCount > DT_VERTS_PER_POLYGON )
+			return false;
+		for ( int j = 0; j < p.vertCount; ++j )
+		{
+			if ( p.verts[j] >= h->vertCount )
+				return false;
+			const unsigned short nei = p.neis[j];
+			if ( nei && !( nei & DT_EXT_LINK ) && (int)( nei - 1 ) >= h->polyCount )
+				return false;
+		}
+	}
+
+	for ( int i = 0; i < h->detailMeshCount; ++i )
+	{
+		const dtPolyDetail &pd = dmeshes[i];
+		if ( (long long)pd.vertBase + pd.vertCount > h->detailVertCount || (long long)pd.triBase + pd.triCount > h->detailTriCount )
+			return false;
+		const int nIdx = polys[i].vertCount + pd.vertCount;
+		for ( int j = 0; j < pd.triCount; ++j )
+		{
+			const unsigned char *t = &dtris[( pd.triBase + j ) * 4];
+			if ( t[0] >= nIdx || t[1] >= nIdx || t[2] >= nIdx )
+				return false;
+		}
+	}
+
+	for ( int i = 0; i < h->bvNodeCount; ++i )
+	{
+		const int idx = bv[i].i;
+		// Leaf: poly index. Internal: escape offset (-idx), must stay inside the tree.
+		if ( idx >= 0 ? idx >= h->polyCount : ( idx < -h->bvNodeCount || i - idx > h->bvNodeCount ) )
+			return false;
+	}
+
+	for ( int i = 0; i < h->offMeshConCount; ++i )
+	{
+		if ( offs[i].poly < h->offMeshBase || offs[i].poly >= h->polyCount )
+			return false;
+		for ( int k = 0; k < 6; ++k )
+			if ( !RecastIsFinite( offs[i].pos[k] ) )
+				return false;
+	}
+	return true;
+}
+
 bool CRecastNavMesh::Load( const char *pszFile, bool bIgnoreMapCRC )
 {
 	Clear();
 
 	char szPath[MAX_PATH];
-	if ( !pszFile || !pszFile[0] )
-	{
-		GetDefaultFileName( szPath, sizeof( szPath ) );
-		pszFile = szPath;
-	}
+	if ( !ResolveFileName( pszFile, szPath, sizeof( szPath ) ) )
+		return false;
+	pszFile = szPath;
 
 	FileHandle_t fh = filesystem->Open( pszFile, "rb", "MOD" );
 	if ( fh == FILESYSTEM_INVALID_HANDLE )
@@ -276,6 +465,13 @@ bool CRecastNavMesh::Load( const char *pszFile, bool bIgnoreMapCRC )
 		return false;
 	}
 
+	if ( !RecastValidateFileHeader( hdr ) )
+	{
+		Warning( "[Recast] %s: invalid mesh or build parameters\n", pszFile );
+		filesystem->Close( fh );
+		return false;
+	}
+
 	dtNavMesh *pMesh = dtAllocNavMesh();
 	if ( !pMesh || dtStatusFailed( pMesh->init( &hdr.meshParams ) ) )
 	{
@@ -285,19 +481,25 @@ bool CRecastNavMesh::Load( const char *pszFile, bool bIgnoreMapCRC )
 		return false;
 	}
 
+	// Any malformed tile fails the whole load: a partially loaded mesh
+	// would silently produce wrong routes.
+	bool bOk = true;
 	int nLoaded = 0;
-	for ( int i = 0; i < hdr.numTiles; ++i )
+	for ( int i = 0; i < hdr.numTiles && bOk; ++i )
 	{
+		bOk = false;
+
 		RecastNavTileHeader_t th;
 		if ( filesystem->Read( &th, sizeof( th ), fh ) != (int)sizeof( th ) )
 			break;
-		if ( !th.tileRef || th.dataSize <= 0 || th.dataSize > ( 64 << 20 ) )
+		if ( !th.tileRef || th.dataSize < (int)sizeof( dtMeshHeader ) || th.dataSize > RECAST_MAX_TILE_BYTES )
 			break;
 
 		unsigned char *pData = (unsigned char *)dtAlloc( th.dataSize, DT_ALLOC_PERM );
 		if ( !pData )
 			break;
-		if ( filesystem->Read( pData, th.dataSize, fh ) != th.dataSize )
+		if ( filesystem->Read( pData, th.dataSize, fh ) != th.dataSize ||
+			!RecastValidateTileData( pData, th.dataSize, hdr.meshParams ) )
 		{
 			dtFree( pData );
 			break;
@@ -305,16 +507,17 @@ bool CRecastNavMesh::Load( const char *pszFile, bool bIgnoreMapCRC )
 		if ( dtStatusFailed( pMesh->addTile( pData, th.dataSize, DT_TILE_FREE_DATA, th.tileRef, 0 ) ) )
 		{
 			dtFree( pData );
-			continue;
+			break;
 		}
 		++nLoaded;
+		bOk = true;
 	}
 	filesystem->Close( fh );
 
-	if ( nLoaded == 0 )
+	if ( !bOk || nLoaded == 0 )
 	{
-		dtFreeNavMesh( pMesh );
-		Warning( "[Recast] %s contained no usable tiles\n", pszFile );
+		dtFreeNavMesh( pMesh );	// frees the tiles already added (DT_TILE_FREE_DATA)
+		Warning( "[Recast] %s: corrupt or empty tile data (%d of %d tiles read); rebuild with recast_build\n", pszFile, nLoaded, hdr.numTiles );
 		return false;
 	}
 
@@ -374,7 +577,16 @@ bool CRecastNavMesh::FindPath( const Vector &vStart, const Vector &vEnd, CUtlVec
 	float pathEnd[3];
 	dtVcopy( pathEnd, eNear );
 	if ( polys[nPolys - 1] != endRef )
-		m_pQuery->closestPointOnPoly( polys[nPolys - 1], epos, pathEnd, NULL );
+	{
+		if ( dtStatusFailed( m_pQuery->closestPointOnPoly( polys[nPolys - 1], epos, pathEnd, NULL ) ) )
+		{
+			// Fall back to the nearest point on the last corridor poly's
+			// boundary; failing that, give up.
+			if ( dtStatusFailed( m_pQuery->closestPointOnPolyBoundary( polys[nPolys - 1], epos, pathEnd ) ) )
+				return false;
+		}
+		bPartial = true;
+	}
 
 	float straight[RECAST_MAX_STRAIGHT_POINTS * 3];
 	unsigned char straightFlags[RECAST_MAX_STRAIGHT_POINTS];
@@ -384,6 +596,9 @@ bool CRecastNavMesh::FindPath( const Vector &vStart, const Vector &vEnd, CUtlVec
 		&nStraight, RECAST_MAX_STRAIGHT_POINTS, 0 );
 	if ( dtStatusFailed( status ) || nStraight <= 0 )
 		return false;
+	// Ran out of straight-path slots: the returned points stop short of the goal.
+	if ( dtStatusDetail( status, DT_BUFFER_TOO_SMALL ) )
+		bPartial = true;
 
 	out.EnsureCapacity( nStraight );
 	for ( int i = 0; i < nStraight; ++i )
@@ -487,14 +702,14 @@ CON_COMMAND_F( recast_build, "Build the Recast navmesh for the current map.", FC
 	g_RecastNav.Build();
 }
 
-CON_COMMAND_F( recast_save, "Save the Recast navmesh to maps/<map>.rcnav (or the given file).", FCVAR_GAMEDLL )
+CON_COMMAND_F( recast_save, "Save the Recast navmesh to maps/<map>.rcnav, or maps/<name>.rcnav when a name is given.", FCVAR_GAMEDLL )
 {
 	if ( !UTIL_IsCommandIssuedByServerAdmin() )
 		return;
 	g_RecastNav.Save( args.ArgC() > 1 ? args.Arg( 1 ) : NULL );
 }
 
-CON_COMMAND_F( recast_load, "Load the Recast navmesh from maps/<map>.rcnav (or the given file). Second arg 1 ignores the map CRC.", FCVAR_CHEAT )
+CON_COMMAND_F( recast_load, "Load the Recast navmesh from maps/<map>.rcnav, or maps/<name>.rcnav when a name is given. Second arg 1 ignores the map CRC.", FCVAR_CHEAT )
 {
 	if ( !UTIL_IsCommandIssuedByServerAdmin() )
 		return;

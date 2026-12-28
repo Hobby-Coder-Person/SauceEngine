@@ -1387,7 +1387,8 @@ AI_Waypoint_t *CAI_Pathfinder::BuildLocalRoute(const Vector &vStart, const Vecto
 ConVar ai_no_local_paths( "ai_no_local_paths", "0" );
 
 // [SEC-RECAST] Recast/Detour navmesh routing for ground NPCs
-ConVar ai_use_recast( "ai_use_recast", "1", FCVAR_NONE, "Recast navmesh routes for ground NPCs: 0 = off, 1 = fallback when the node route fails or the map has no nodes, 2 = prefer Recast before nodes" );
+// Maps that ship a node graph keep stock behaviour by default.
+ConVar ai_use_recast( "ai_use_recast", "1", FCVAR_NONE, "Recast navmesh routes for ground NPCs: 0 = off, 1 = only on maps without a node graph, 2 = also when a node route fails, 3 = prefer Recast before nodes" );
 
 //-----------------------------------------------------------------------------
 // [SEC-RECAST] Purpose: Builds a ground route along the Recast navmesh.
@@ -1396,6 +1397,8 @@ ConVar ai_use_recast( "ai_use_recast", "1", FCVAR_NONE, "Recast navmesh routes f
 //-----------------------------------------------------------------------------
 AI_Waypoint_t *CAI_Pathfinder::BuildRecastRoute( const Vector &vStart, const Vector &vEnd, int buildFlags, float goalTolerance )
 {
+	// Ground only. Fly/swim and climbing (bits_BUILD_CLIMB) NPCs never use
+	// Recast: the navmesh has no ladder/climb or air connections.
 	if ( !( buildFlags & bits_BUILD_GROUND ) || ( buildFlags & ( bits_BUILD_FLY | bits_BUILD_CLIMB ) ) )
 		return NULL;
 
@@ -1485,9 +1488,11 @@ AI_Waypoint_t *CAI_Pathfinder::BuildRoute( const Vector &vStart, const Vector &v
 								  buildFlags, goalTolerance);
 	}
 
-	// [SEC-RECAST] ai_use_recast 2: prefer the Recast navmesh over the node graph
+	// [SEC-RECAST] ai_use_recast 3: prefer the Recast navmesh over the node graph.
+	// Climbing NPCs (bits_BUILD_CLIMB) never get here with ground flags, so
+	// they always use the node graph; BuildRecastRoute rejects them too.
 	const int nRecastMode = ai_use_recast.GetInt();
-	if ( !pResult && nRecastMode == 2 )
+	if ( !pResult && nRecastMode >= 3 )
 	{
 		pResult = BuildRecastRoute( vStart, vEnd, buildFlags, goalTolerance );
 	}
@@ -1498,8 +1503,9 @@ AI_Waypoint_t *CAI_Pathfinder::BuildRoute( const Vector &vStart, const Vector &v
 		pResult = BuildNodeRoute( vStart, vEnd, buildFlags, goalTolerance );
 	}
 
-	// [SEC-RECAST] ai_use_recast 1: fall back to Recast when the node route fails (or the map has no nodes)
-	if ( !pResult && nRecastMode == 1 )
+	// [SEC-RECAST] ai_use_recast 1: only on maps without a node graph;
+	// 2: also as a fallback when the node route fails
+	if ( !pResult && ( nRecastMode == 2 || ( nRecastMode == 1 && GetNetwork()->NumNodes() == 0 ) ) )
 	{
 		pResult = BuildRecastRoute( vStart, vEnd, buildFlags, goalTolerance );
 	}

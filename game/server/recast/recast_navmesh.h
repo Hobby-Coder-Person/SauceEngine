@@ -22,7 +22,7 @@ class dtNavMeshQuery;
 class dtQueryFilter;
 
 #define RECAST_NAV_MAGIC	( ('R' << 24) | ('C' << 16) | ('N' << 8) | 'V' )
-#define RECAST_NAV_VERSION	1
+#define RECAST_NAV_VERSION	2	// 2: map identity includes BSP size + world bounds
 
 class CRecastNavMesh : public CAutoGameSystemPerFrame
 {
@@ -60,6 +60,9 @@ public:
 
 	void	DebugDraw( const Vector &vCenter, float flRadius, int nMode, float flDuration ) const;
 	void	GetDefaultFileName( char *pszOut, int nOutLen ) const;
+	// Maps a user-supplied name to "maps/<name>.rcnav"; rejects "..",
+	// absolute paths and drive letters. NULL/empty -> current map.
+	bool	ResolveFileName( const char *pszFile, char *pszOut, int nOutLen ) const;
 
 	static unsigned int ComputeMapCRC();
 
