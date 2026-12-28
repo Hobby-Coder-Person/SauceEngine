@@ -149,6 +149,36 @@ projects={
 	]
 }
 
+# [SEC-OPT] physics backends selectable with --physics
+VALID_PHYSICS = ['ivp', 'jolt']
+
+def sec_adjust_projects(lst, physics):
+	'''[SEC-OPT] Applies --physics and Recast additions to a project list (returns a new list)'''
+	lst = list(lst)
+
+	if physics == 'jolt':
+		removed = [i for i, p in enumerate(lst) if p == 'vphysics' or p.startswith('ivp/')]
+		if removed:
+			pos = removed[0]
+			lst = [p for p in lst if not (p == 'vphysics' or p.startswith('ivp/'))]
+			lst[pos:pos] = ['jolt', 'vphysics_jolt']
+
+	# Recast/Detour static lib, linked into server
+	if 'game/server' in lst and 'recastnav' not in lst:
+		lst.insert(lst.index('game/server'), 'recastnav')
+
+	return lst
+
+def sec_filter_existing(conf, lst):
+	'''[SEC-OPT] Skip listed folders that don't exist yet, instead of breaking configure'''
+	out = []
+	for p in lst:
+		if os.path.isdir(os.path.join(conf.path.abspath(), p)):
+			out.append(p)
+		else:
+			conf.msg('--X %s' % p, 'folder not found, skipped', color='YELLOW')
+	return out
+
 @Configure.conf
 def check_pkg(conf, package, uselib_store, fragment, *k, **kw):
 	errormsg = '{0} not available! Install {0} development package. Also you may need to set PKG_CONFIG_PATH environment variable'.format(package)
@@ -322,6 +352,10 @@ def options(opt):
 	grp.add_option('--sanitize', action = 'store', dest = 'SANITIZE', default = '',
 		help = 'build with sanitizers [default: %default]')
 
+	# [SEC-OPT]
+	grp.add_option('--physics', action = 'store', dest = 'PHYSICS', type = 'choice', choices = VALID_PHYSICS, default = 'ivp',
+		help = 'physics backend: %s [default: %%default]' % ', '.join(VALID_PHYSICS))
+
 	opt.load('compiler_optimizations subproject')
 
 	opt.load('xcompile compiler_cxx compiler_c sdl2 clang_compilation_database strip_on_install_v2 waf_unit_test subproject')
@@ -459,6 +493,14 @@ def configure(conf):
 
 	define_platform(conf)
 
+	# [SEC-OPT] x64 can't target 5.01 (XP 32-bit); use Windows 7 as minimum for 64-bit builds
+	if conf.env.DEST_OS == 'win32' and conf.env.DEST_CPU != 'x86':
+		conf.env.MSVC_SUBSYSTEM = 'WINDOWS,6.01'
+
+	# [SEC-OPT] stored in env so build() sees the same project list
+	conf.env.PHYSICS = conf.options.PHYSICS
+	conf.msg('Physics backend', conf.env.PHYSICS)
+
 	if conf.env.TOGLES:
 		projects['game'] += ['togles']
 	elif conf.env.GL:
@@ -494,6 +536,11 @@ def configure(conf):
 	]
 
 	cflags, linkflags = conf.get_optimization_flags()
+	simd_flags = conf.get_simd_flags() # [SEC-OPT] None means stock flags
+
+	# [SEC-OPT]
+	if conf.env.SIMD_QUATERNION:
+		conf.env.append_unique('DEFINES', ['SOURCE_SIMD_QUATERNION'])
 
 
 	flags = []
@@ -521,6 +568,10 @@ def configure(conf):
 	elif conf.env.COMPILER_CC != 'msvc' and conf.env.DEST_OS != 'darwin' and conf.env.DEST_CPU in ['x86', 'x86_64']:
 		flags += ['-march=core2']
 
+	# [SEC-OPT] --simd for GCC/Clang, global so every target matches
+	if conf.env.COMPILER_CC != 'msvc' and simd_flags:
+		flags += simd_flags
+
 	if conf.env.DEST_CPU in ['x86', 'x86_64']:
 		flags += ['-mfpmath=sse']
 	elif conf.env.DEST_CPU in ['arm', 'aarch64']:
@@ -538,7 +589,6 @@ def configure(conf):
 	else:
 		cflags += [
 			'/I'+os.path.abspath('.')+'/thirdparty/SDL',
-			'/arch:SSE' if conf.env.DEST_CPU == 'x86' else '/arch:AVX',
 			'/GF',
 			'/Gy',
 			'/fp:fast',
@@ -548,6 +598,12 @@ def configure(conf):
 			'/TP',
 			'/EHsc'
 		]
+
+		# [SEC-OPT] --simd for MSVC (stock: /arch:SSE on x86, /arch:AVX on x64)
+		if simd_flags is None:
+			cflags += ['/arch:SSE' if conf.env.DEST_CPU == 'x86' else '/arch:AVX']
+		else:
+			cflags += simd_flags
 
 		if conf.options.BUILD_TYPE == 'debug':
 			linkflags += [
@@ -560,7 +616,8 @@ def configure(conf):
 			]
 		else:
 			linkflags += [
-				'/INCREMENTAL',
+				# [SEC-OPT] incremental linking is incompatible with /OPT:REF,ICF and /LTCG
+				'/INCREMENTAL:NO' if conf.options.BUILD_TYPE in ['release', 'fast', 'fastnative'] else '/INCREMENTAL',
 				'/NODEFAULTLIB:libc',
 				'/NODEFAULTLIB:libcd',
 				'/NODEFAULTLIB:libcmtd',
@@ -617,12 +674,17 @@ def configure(conf):
 		conf.env.CC.insert(0, 'ccache')
 		conf.env.CXX.insert(0, 'ccache')
 
+	# [SEC-OPT] apply --physics/Recast, skip missing folders, remember final list for build()
 	if conf.options.TESTS:
-		conf.add_subproject(projects['tests'])
+		prj_list = projects['tests']
 	elif conf.options.DEDICATED:
-		conf.add_subproject(projects['dedicated'])
+		prj_list = projects['dedicated']
 	else:
-		conf.add_subproject(projects['game'])
+		prj_list = projects['game']
+
+	prj_list = sec_filter_existing(conf, sec_adjust_projects(prj_list, conf.env.PHYSICS))
+	conf.env.SEC_PROJECT_LIST = prj_list
+	conf.add_subproject(prj_list)
 
 def build(bld):
 	os.environ["CCACHE_DIR"] = os.path.abspath('.ccache/'+bld.env.COMPILER_CC+'/'+bld.env.DEST_OS+'/'+bld.env.DEST_CPU)
@@ -631,6 +693,11 @@ def build(bld):
 		sdl_name = 'SDL2.dll' if bld.env.DEST_OS == 'win32' else 'libSDL2.so'
 		sdl_path = os.path.join('lib', bld.env.DEST_OS, bld.env.DEST_CPU, sdl_name)
 		bld.install_files(bld.env.LIBDIR, [sdl_path])
+
+	# [SEC-OPT] use exactly the list configure() recursed into
+	if bld.env.SEC_PROJECT_LIST:
+		bld.add_subproject(bld.env.SEC_PROJECT_LIST)
+		return
 
 	if bld.env.DEST_OS == 'win32':
 		projects['game'] += ['utils/bzip2']

@@ -32,12 +32,28 @@ compiler_optimizations.CFLAGS['gottagofast'] = {
 
 VALID_BUILD_TYPES = ['fastnative', 'fast', 'release', 'debug', 'nooptimize', 'sanitize', 'none']
 
+# [SEC-OPT] build types that produce optimized "shipping" binaries
+RELEASE_BUILD_TYPES = ['fastnative', 'fast', 'release']
+
+VALID_SIMD = ['default', 'sse2', 'avx', 'avx2']
+VALID_PGO = ['off', 'instrument', 'optimize']
+
 LINKFLAGS = {
 	'common': {
 		'msvc':  ['/DEBUG'], # always create PDB, doesn't affect result binaries
 		'clang': ['-fvisibility=hidden'],
 		'gcc':   ['-Wl,--no-undefined'],
 		'owcc':  ['-Wl,option stack=512k', '-fvisibility=hidden']
+	},
+	# [SEC-OPT] /DEBUG implies /OPT:NOREF,NOICF; re-enable dead code removal and COMDAT folding explicitly
+	'fast': {
+		'msvc':  ['/OPT:REF', '/OPT:ICF']
+	},
+	'fastnative': {
+		'msvc':  ['/OPT:REF', '/OPT:ICF']
+	},
+	'release': {
+		'msvc':  ['/OPT:REF', '/OPT:ICF']
 	},
 	'sanitize': {
 		'clang': ['-fsanitize=undefined', '-fsanitize=address'],
@@ -47,26 +63,26 @@ LINKFLAGS = {
 
 CFLAGS = {
 	'common': {
-		# disable thread-safe local static initialization for C++11 code, as it cause crashes on Windows XP
-		'msvc':    ['/D_USING_V110_SDK71_', '/Zi', '/FS', '/Zc:threadSafeInit-'],
+		# [SEC-OPT] '/Zc:threadSafeInit-' (XP workaround) moved to get_optimization_flags, 32-bit only
+		'msvc':    ['/D_USING_V110_SDK71_', '/Zi', '/FS'],
 		'clang':   ['-fno-strict-aliasing', '-fvisibility=hidden'],
 		'gcc':     ['-fno-strict-aliasing', '-fvisibility=hidden'],
 		'owcc':	   ['-fno-short-enum', '-ffloat-store', '-g0']
 	},
 	'fast': {
-		'msvc':	   ['/O2', '/Oy', '/MT'],
+		'msvc':	   ['/O2', '/Oy', '/MT', '/Gw'], # [SEC-OPT] /Gw
 		'gcc':	   ['-Ofast'],
 		'clang':   ['-Ofast'],
 		'default': ['-O3']
 	},
 	'fastnative': {
-		'msvc':    ['/O2', '/Oy', '/MT'],
+		'msvc':    ['/O2', '/Oy', '/MT', '/Gw'], # [SEC-OPT] /Gw
 		'gcc':     ['-O2', '-march=native', '-funsafe-math-optimizations', '-funsafe-loop-optimizations', '-fomit-frame-pointer'],
 		'clang':   ['-O2', '-march=native'],
 		'default': ['-O3']
 	},
 	'release': {
-		'msvc':    ['/O2', '/MT'],
+		'msvc':    ['/O2', '/MT', '/Gw'], # [SEC-OPT] /Gw
 		'owcc':    ['-O3', '-fomit-leaf-frame-pointer', '-fomit-frame-pointer', '-finline-functions', '-finline-limit=512'],
 		'default': ['-O2', '-funsafe-math-optimizations', '-ftree-vectorize', '-ffast-math']
 	},
@@ -117,6 +133,16 @@ def options(opt):
 	grp.add_option('--enable-poly-opt', action = 'store_true', dest = 'POLLY', default = False,
 		help = 'enable polyhedral optimization if possible [default: %default]')
 
+	# [SEC-OPT] opt-in optimization options, defaults keep stock behaviour
+	grp.add_option('--simd', action = 'store', dest = 'SIMD', type = 'choice', choices = VALID_SIMD, default = 'default',
+		help = 'x86 SIMD baseline applied to ALL targets: %s [default: %%default]' % ', '.join(VALID_SIMD))
+
+	grp.add_option('--pgo', action = 'store', dest = 'PGO', type = 'choice', choices = VALID_PGO, default = 'off',
+		help = 'MSVC profile guided optimization (requires --enable-lto): %s [default: %%default]' % ', '.join(VALID_PGO))
+
+	grp.add_option('--simd-quaternion', action = 'store_true', dest = 'SIMD_QUATERNION', default = False,
+		help = 'use SIMD quaternion math paths (defines SOURCE_SIMD_QUATERNION) [default: %default]')
+
 def configure(conf):
 	conf.start_msg('Build type')
 	if conf.options.BUILD_TYPE == None:
@@ -129,6 +155,17 @@ def configure(conf):
 
 	conf.msg('LTO build', 'yes' if conf.options.LTO else 'no')
 	conf.msg('PolyOpt build', 'yes' if conf.options.POLLY else 'no')
+	conf.msg('SIMD baseline', conf.options.SIMD) # [SEC-OPT]
+	conf.msg('PGO', conf.options.PGO) # [SEC-OPT]
+	conf.msg('SIMD quaternion', 'yes' if conf.options.SIMD_QUATERNION else 'no') # [SEC-OPT]
+
+	# [SEC-OPT] compiler isn't known yet here, MSVC-only check happens in get_optimization_flags
+	if conf.options.PGO != 'off' and not conf.options.LTO:
+		conf.fatal('--pgo=%s requires --enable-lto' % conf.options.PGO)
+
+	conf.env.SIMD = conf.options.SIMD
+	conf.env.PGO = conf.options.PGO
+	conf.env.SIMD_QUATERNION = conf.options.SIMD_QUATERNION
 
 	# -march=native should not be used
 	if conf.options.BUILD_TYPE.startswith('fast'):
@@ -152,11 +189,68 @@ def get_optimization_flags(conf):
 
 	cflags = conf.get_flags_by_type(CFLAGS, conf.options.BUILD_TYPE, conf.env.COMPILER_CC, conf.env.CC_VERSION[0])
 
+	is_msvc = conf.env.COMPILER_CC == 'msvc'
+	is_release = conf.options.BUILD_TYPE in RELEASE_BUILD_TYPES
+
+	# [SEC-OPT] disable thread-safe local static init only for 32-bit MSVC (Windows XP workaround)
+	if is_msvc and conf.env.DEST_CPU == 'x86':
+		cflags += ['/Zc:threadSafeInit-']
+
+	# [SEC-OPT] PGO is MSVC-only
+	if conf.options.PGO != 'off' and not is_msvc:
+		conf.fatal('--pgo=%s is only supported with MSVC (current compiler: %s)' % (conf.options.PGO, conf.env.COMPILER_CC))
+
 	if conf.options.LTO:
-		linkflags+= conf.get_flags_by_compiler(LTO_LINKFLAGS, conf.env.COMPILER_CC)
+		if is_msvc and conf.options.PGO != 'off':
+			# [SEC-OPT] modern spelling of /LTCG:PGInstrument and /LTCG:PGOptimize
+			if conf.options.PGO == 'instrument':
+				linkflags += ['/LTCG', '/GENPROFILE']
+			else:
+				linkflags += ['/LTCG', '/USEPROFILE']
+		else:
+			linkflags+= conf.get_flags_by_compiler(LTO_LINKFLAGS, conf.env.COMPILER_CC)
 		cflags   += conf.get_flags_by_compiler(LTO_CFLAGS, conf.env.COMPILER_CC)
+
+		# [SEC-OPT] lib.exe must know about /GL objects, otherwise it warns and LTCG may be lost
+		if is_msvc:
+			conf.env.append_unique('ARFLAGS', ['/LTCG'])
 
 	if conf.options.POLLY:
 		cflags   += conf.get_flags_by_compiler(POLLY_CFLAGS, conf.env.COMPILER_CC)
 
+	# [SEC-OPT] Linux GCC: call through GOT directly instead of PLT stubs (gcc >= 6)
+	if is_release and conf.env.COMPILER_CC == 'gcc' and conf.env.DEST_OS == 'linux':
+		try: gcc_major = int(conf.env.CC_VERSION[0])
+		except (ValueError, TypeError, IndexError): gcc_major = 0
+		if gcc_major >= 6:
+			cflags += ['-fno-plt']
+
 	return cflags, linkflags
+
+@conf
+def get_simd_flags(conf):
+	'''[SEC-OPT] Returns SIMD baseline compile flags for --simd.
+	Must be applied identically to every target (client/server prediction consistency).
+
+	:returns: list of flags, or None for "keep the stock flags"
+	'''
+	simd = conf.options.SIMD
+	if simd == 'default':
+		return None
+
+	cpu = conf.env.DEST_CPU
+	if cpu not in ['x86', 'x86_64', 'amd64']:
+		Logs.warn('WARNING: --simd=%s ignored on %s' % (simd, cpu))
+		return []
+
+	if conf.env.COMPILER_CC == 'msvc':
+		if simd == 'sse2':
+			# x64 always has SSE2, /arch:SSE2 is x86 only
+			return ['/arch:SSE2'] if cpu == 'x86' else []
+		return {'avx': ['/arch:AVX'], 'avx2': ['/arch:AVX2']}[simd]
+
+	return {
+		'sse2': ['-msse2'],
+		'avx':  ['-mavx'],
+		'avx2': ['-mavx2', '-mfma', '-mf16c', '-mbmi', '-mbmi2', '-mlzcnt', '-mmovbe'] # ~x86-64-v3, works on older GCC/Clang too
+	}[simd]
