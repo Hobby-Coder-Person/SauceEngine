@@ -1,0 +1,110 @@
+#! /usr/bin/env python
+# encoding: utf-8
+#
+# vphysics_jolt: IPhysics / IPhysicsCollision / IPhysicsSurfaceProps implemented
+# on top of Jolt Physics. Selected with `./waf configure --physics=jolt`; the
+# top-level wscript then builds 'jolt' + 'vphysics_jolt' instead of 'vphysics'
+# and the 'ivp/...' projects.
+#
+# The engine loads the module by file name "vphysics" (launcher.cpp,
+# dedicated/sys_windows.cpp), so the target name is 'vphysics' and the output
+# is vphysics.dll / vphysics.so, installed where the IVP build installs it.
+#
+# All *.cpp in this folder are compiled with C++17 (feature 'jolt_cxx17').
+# memoverride.cpp and filesystem_helpers.cpp are compiled in a separate object
+# task generator with the engine's normal C++ flags because memoverride.cpp
+# uses dynamic exception specifications (throw(std::bad_alloc)) on OSX/Android,
+# which are ill-formed in C++17.
+
+from waflib import Utils, TaskGen
+import os
+
+top = '.'
+PROJECT_NAME = 'vphysics'
+
+@TaskGen.feature('jolt_cxx17')
+@TaskGen.after_method('propagate_uselib_vars')
+def jolt_cxx17_flags(self):
+	# NOTE: identical copy of the function in ../jolt/wscript - keep in sync.
+	env = self.env
+	if env.COMPILER_CC == 'msvc':
+		drop = ('/arch:SSE', '/std:c++14', '/std:c++11')
+		flags = [f for f in env.CXXFLAGS if f not in drop]
+		flags += ['/std:c++17', '/Zc:__cplusplus', '/bigobj']
+		if env.DEST_CPU == 'x86':
+			flags += ['/arch:SSE2']
+	else:
+		drop = ('-std=c++11', '-std=gnu++11', '-std=c++14', '-std=gnu++14')
+		flags = [f for f in env.CXXFLAGS if f not in drop]
+		flags += ['-std=c++17', '-Wno-register']
+	env.CXXFLAGS = flags
+
+# [SEC] Explicit per-target C++17 flags. The 'jolt_cxx17' feature method does
+# not run before the compile tasks pick up their flags, so pass them directly.
+def jolt_extra_cxxflags(env):
+	if env.COMPILER_CC == 'msvc':
+		flags = ['/std:c++17', '/Zc:__cplusplus', '/bigobj']
+		if env.DEST_CPU == 'x86':
+			flags += ['/arch:SSE2']
+		return flags
+	return ['-std=c++17', '-Wno-register']
+
+def options(opt):
+	# stub
+	return
+
+def configure(conf):
+	conf.env.append_unique('DEFINES', [
+		'VPHYSICS_EXPORTS',
+		'VPHYSICS_JOLT',
+	])
+	if conf.env.COMPILER_CC == 'msvc':
+		# Source typedefs 'byte'; keep std::byte out of the way under C++17.
+		conf.env.append_unique('DEFINES', ['_HAS_STD_BYTE=0'])
+
+def build(bld):
+	source = bld.path.ant_glob('*.cpp')
+
+	legacy_source = [
+		'../public/filesystem_helpers.cpp',
+		'../public/tier0/memoverride.cpp',
+	]
+
+	includes = [
+		'.',
+		'../public',
+		'../public/tier0',
+		'../public/tier1',
+	]
+
+	defines = []
+
+	libs = ['tier0','tier1','tier2','vstdlib','mathlib','jolt']
+
+	install_path = bld.env.LIBDIR
+
+	# Engine-flag (C++11) objects linked into the module.
+	bld.objects(
+		source   = legacy_source,
+		target   = 'vphysics_jolt_legacy_objs',
+		name     = 'vphysics_jolt_legacy_objs',
+		features = 'cxx',
+		includes = includes,
+		defines  = defines,
+		use      = ['tier0'],
+		idx      = bld.get_taskgen_count()
+	)
+
+	bld.shlib(
+		source   = source,
+		target   = PROJECT_NAME,
+		name     = PROJECT_NAME,
+		features = 'c cxx jolt_cxx17',
+		cxxflags = jolt_extra_cxxflags(bld.env),
+		includes = includes,
+		defines  = defines,
+		use      = libs + ['vphysics_jolt_legacy_objs'],
+		install_path = install_path,
+		subsystem = bld.env.MSVC_SUBSYSTEM,
+		idx      = bld.get_taskgen_count()
+	)

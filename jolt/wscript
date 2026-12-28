@@ -1,0 +1,100 @@
+#! /usr/bin/env python
+# encoding: utf-8
+#
+# Jolt Physics (https://github.com/jrouwe/JoltPhysics, MIT license, see LICENSE)
+# built as a static library for the vphysics_jolt backend (--physics=jolt).
+#
+# Layout: this folder contains Jolt/ exactly as shipped upstream, so that
+# `#include <Jolt/Jolt.h>` resolves through export_includes = this folder.
+#
+# Excluded from the build (copied but not compiled):
+#   Jolt/Physics/Hair/**  - GPU hair simulation, needs Jolt/Compute + shaders
+#   Jolt/Compute/**       - DX12/VK/MTL/WGPU/CPU compute backends
+#   Jolt/Shaders/**       - HLSL compute shaders and their CPU wrappers
+# Nothing outside those folders references them (RegisterTypes.cpp does not
+# register Hair types), so the remaining library links cleanly.
+# Jolt/Renderer/** is compiled but is empty unless JPH_DEBUG_RENDERER is defined
+# (it is not).
+#
+# Jolt requires C++17 while the engine builds with -std=c++11 (GCC/Clang) and,
+# on win32 x86, /arch:SSE. The 'jolt_cxx17' task generator feature below
+# removes those flags for the task generators that request it and appends
+# -std=c++17 / /std:c++17 (and /arch:SSE2 on MSVC x86). vphysics_jolt/wscript
+# defines the same feature (identical code, so registering it twice is harmless).
+
+from waflib import Utils, TaskGen
+import os
+
+top = '.'
+PROJECT_NAME = 'jolt'
+
+JOLT_EXCLUDE = [
+	'Jolt/Physics/Hair/**',
+	'Jolt/Compute/**',
+	'Jolt/Shaders/**',
+]
+
+@TaskGen.feature('jolt_cxx17')
+@TaskGen.after_method('propagate_uselib_vars')
+def jolt_cxx17_flags(self):
+	env = self.env
+	if env.COMPILER_CC == 'msvc':
+		drop = ('/arch:SSE', '/std:c++14', '/std:c++11')
+		flags = [f for f in env.CXXFLAGS if f not in drop]
+		flags += ['/std:c++17', '/Zc:__cplusplus', '/bigobj']
+		if env.DEST_CPU == 'x86':
+			flags += ['/arch:SSE2']
+	else:
+		drop = ('-std=c++11', '-std=gnu++11', '-std=c++14', '-std=gnu++14')
+		flags = [f for f in env.CXXFLAGS if f not in drop]
+		flags += ['-std=c++17', '-Wno-register']
+	env.CXXFLAGS = flags
+
+# [SEC] Explicit per-target C++17 flags. The 'jolt_cxx17' feature method does
+# not run before the compile tasks pick up their flags, so pass them directly.
+def jolt_extra_cxxflags(env):
+	if env.COMPILER_CC == 'msvc':
+		flags = ['/std:c++17', '/Zc:__cplusplus', '/bigobj']
+		if env.DEST_CPU == 'x86':
+			flags += ['/arch:SSE2']
+		return flags
+	return ['-std=c++17', '-Wno-register']
+
+def options(opt):
+	# stub
+	return
+
+def configure(conf):
+	# Defines shared by the library and every consumer (exported below).
+	defines = ['JPH_OBJECT_LAYER_BITS=16']
+	if conf.options.BUILD_TYPE == 'debug':
+		defines += ['JPH_DEBUG', 'JPH_ENABLE_ASSERTS']
+	# NOT defined on purpose: JPH_DOUBLE_PRECISION, JPH_PROFILE_ENABLED,
+	# JPH_DEBUG_RENDERER, JPH_DISABLE_CUSTOM_ALLOCATOR, JPH_SHARED_LIBRARY.
+	conf.env.JOLT_DEFINES = defines
+
+def build(bld):
+	source = bld.path.ant_glob('Jolt/**/*.cpp', excl=JOLT_EXCLUDE)
+
+	includes = [
+		'.',
+	]
+
+	defines = list(bld.env.JOLT_DEFINES or ['JPH_OBJECT_LAYER_BITS=16'])
+
+	libs = []
+
+	bld.stlib(
+		source   = source,
+		target   = PROJECT_NAME,
+		name     = PROJECT_NAME,
+		features = 'cxx jolt_cxx17',
+		cxxflags = jolt_extra_cxxflags(bld.env),
+		includes = includes,
+		defines  = defines,
+		export_includes = ['.'],
+		export_defines  = defines,
+		use      = libs,
+		subsystem = bld.env.MSVC_SUBSYSTEM,
+		idx      = bld.get_taskgen_count()
+	)
