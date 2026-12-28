@@ -915,15 +915,21 @@ bool CThreadPool::Start( const ThreadPoolStartParams_t &startParams, const char 
 		}
 		else
 		{
-			// [SEC-OPT] One worker per physical core minus the main thread, clamped to [1, 8]. The old
-			// hard cap of 3 dates from 2007-era quad cores; tier0 now reports real core counts.
-			nThreads = (int)ci.m_nPhysicalProcessors - 1;
-			if ( nThreads < 1 )
-				nThreads = 1;
-			if ( IsPC() && nThreads > 8 )
+			// [SEC-OPT] One worker per physical core minus the main thread (0 on single-core machines, so
+			// jobs keep running inline), capped at 8. The old hard cap of 3 dates from 2007-era quad
+			// cores; tier0 now reports real core counts.
+#if defined( __arm__ ) || defined( __aarch64__ ) || defined( ANDROID )
+			// [SEC-OPT] ARM/big.LITTLE: tier0 reports physical == logical and many cores are slow
+			// efficiency cores, so keep the previous limit of 3 workers there.
+			const int kMaxDefaultWorkers = 3;
+#else
+			const int kMaxDefaultWorkers = 8;
+#endif
+			nThreads = ( ci.m_nPhysicalProcessors > 1 ) ? (int)ci.m_nPhysicalProcessors - 1 : 0;
+			if ( IsPC() && nThreads > kMaxDefaultWorkers )
 			{
-				DevMsg( "Defaulting to limit of 8 worker threads, use -threads on command line if want more\n" );
-				nThreads = 8;
+				DevMsg( "Defaulting to limit of %d worker threads, use -threads on command line if want more\n", kMaxDefaultWorkers );
+				nThreads = kMaxDefaultWorkers;
 			}
 		}
 

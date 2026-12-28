@@ -19,10 +19,10 @@
 
 #include "sse.h"
 
-// [SEC-OPT] MSVC-style inline _asm is only available on 32-bit MSVC. Everywhere else
-// (MSVC x64, MinGW, POSIX) the sqrt/rsqrt/normalize/InvRSquared routines below use
-// intrinsics or GNU asm, so they are now built for 64-bit Windows too.
-#if defined(_WIN32) && !defined(COMPILER_MSVC64) && !defined(_WIN64)
+// [SEC-OPT] MSVC-style inline _asm exists only in 32-bit MSVC (_MSC_VER && _M_IX86).
+// Everywhere else (MSVC x64, MinGW, POSIX, ARM) the sqrt/rsqrt/normalize/InvRSquared
+// routines below use intrinsics or GNU asm, so they are now built for 64-bit Windows too.
+#if defined(_MSC_VER) && defined(_M_IX86)
 #define SSE_MSVC_INLINE_ASM 1
 #endif
 
