@@ -2977,7 +2977,8 @@ void NET_RunFrame( double flRealtime )
 	NET_SetTime( flRealtime );
 
 	RCONServer().RunFrame();
-	MetricsServer().RunFrame(); // Prometheus /metrics endpoint (sv_metrics_enable)
+	if ( !net_noip ) // no IP stack (-nonet / init failure): never try to bind
+		MetricsServer().RunFrame(); // Prometheus /metrics endpoint (sv_metrics_enable)
 
 #ifdef ENABLE_RPT
 	RPTServer().RunFrame();
@@ -3334,6 +3335,8 @@ void NET_Shutdown (void)
 	}
 
 	g_pQueuedPackedSender->Shutdown();
+
+	MetricsServer().Shutdown(); // close metrics sockets before WSACleanup
 
 	net_multiplayer = false;
 	net_dedicated = false;

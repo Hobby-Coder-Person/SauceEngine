@@ -66,6 +66,7 @@ private:
 	CUtlBuffer		m_Body;
 	double			m_flBodyTime;
 	double			m_flNextBindAttempt;
+	double			m_flBindRetryDelay;
 	bool			m_bRebind;
 	bool			m_bWarnedBind;
 };

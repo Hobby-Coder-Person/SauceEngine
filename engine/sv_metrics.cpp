@@ -46,9 +46,20 @@
 // memdbgon must be the last include file in a .cpp file!!!
 #include "tier0/memdbgon.h"
 
+// Non-fatal "try again later" socket condition (EINTR counts as would-block on POSIX)
+static bool MetricsSocketRetry()
+{
+#ifdef POSIX
+	if ( errno == EINTR )
+		return true;
+#endif
+	return SocketWouldBlock();
+}
+
 #define METRICS_IDLE_TIMEOUT		2.0		// seconds a connection may live in total
 #define METRICS_BODY_MAX_AGE		0.25	// seconds a cached body stays valid
-#define METRICS_BIND_RETRY			5.0		// seconds between bind retries after a failure
+#define METRICS_BIND_RETRY_MIN		5.0		// first retry delay after a bind failure
+#define METRICS_BIND_RETRY_MAX		300.0	// retry delay cap (doubles each failure)
 
 static CMetricsServer g_MetricsServer;
 CMetricsServer &MetricsServer()
@@ -159,17 +170,33 @@ static uint64 GetProcessMemoryBytes()
 #endif
 }
 
-// Parses "a.b.c.d" or "a.b.c.d/n" into host-order address + mask
+// Parses "a.b.c.d" or "a.b.c.d/n" into host-order address + mask.
+// Strict: digits only (no sign/spaces), nothing may follow the token.
 static bool ParseCIDR( const char *pTok, uint32 &nAddr, uint32 &nMask )
 {
-	int a, b, c, d, bits = 32;
-	char slash = 0;
-	int nRes = sscanf( pTok, "%d.%d.%d.%d%c%d", &a, &b, &c, &d, &slash, &bits );
-	if ( nRes < 4 )
+	if ( !pTok || pTok[0] < '0' || pTok[0] > '9' )
 		return false;
-	if ( nRes >= 5 && slash != '/' )
+	for ( const char *p = pTok; *p; ++p )
+	{
+		if ( !( ( *p >= '0' && *p <= '9' ) || *p == '.' || *p == '/' ) )
+			return false;
+	}
+
+	int a, b, c, d, bits = 32, nUsed = 0;
+	if ( sscanf( pTok, "%3d.%3d.%3d.%3d%n", &a, &b, &c, &d, &nUsed ) != 4 || nUsed <= 0 )
 		return false;
-	if ( nRes == 5 ) // trailing '/' without number
+	const char *pRest = pTok + nUsed;
+	if ( *pRest == '/' )
+	{
+		++pRest;
+		if ( *pRest < '0' || *pRest > '9' )
+			return false;
+		int nUsed2 = 0;
+		if ( sscanf( pRest, "%2d%n", &bits, &nUsed2 ) != 1 || nUsed2 <= 0 )
+			return false;
+		pRest += nUsed2;
+	}
+	if ( *pRest != 0 )
 		return false;
 	if ( a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255 || bits < 0 || bits > 32 )
 		return false;
@@ -188,6 +215,7 @@ CMetricsServer::CMetricsServer() : m_Socket( this )
 {
 	m_flBodyTime = -1.0;
 	m_flNextBindAttempt = 0.0;
+	m_flBindRetryDelay = METRICS_BIND_RETRY_MIN;
 	m_bRebind = true;
 	m_bWarnedBind = false;
 }
@@ -233,6 +261,7 @@ bool CMetricsServer::EnsureListening()
 		m_Socket.Disconnect();
 		m_bRebind = false;
 		m_flNextBindAttempt = 0.0;
+		m_flBindRetryDelay = METRICS_BIND_RETRY_MIN;
 	}
 
 	if ( m_Socket.IsListening() )
@@ -241,7 +270,8 @@ bool CMetricsServer::EnsureListening()
 	double flNow = Plat_FloatTime();
 	if ( flNow < m_flNextBindAttempt )
 		return false;
-	m_flNextBindAttempt = flNow + METRICS_BIND_RETRY;
+	m_flNextBindAttempt = flNow + m_flBindRetryDelay;
+	m_flBindRetryDelay = ( m_flBindRetryDelay * 2.0 < METRICS_BIND_RETRY_MAX ) ? m_flBindRetryDelay * 2.0 : METRICS_BIND_RETRY_MAX;
 
 	netadr_t adr;
 	if ( !ResolveListenAddress( adr ) )
@@ -258,25 +288,34 @@ bool CMetricsServer::EnsureListening()
 	{
 		if ( !m_bWarnedBind )
 		{
-			Warning( "sv_metrics: failed to listen on %s, retrying every %.0f s\n", adr.ToString(), METRICS_BIND_RETRY );
+			Warning( "sv_metrics: failed to listen on %s, will retry with backoff (up to %.0f s)\n", adr.ToString(), METRICS_BIND_RETRY_MAX );
 			m_bWarnedBind = true;
 		}
 		return false;
 	}
 
 	m_bWarnedBind = false;
+	m_flBindRetryDelay = METRICS_BIND_RETRY_MIN;
 	DevMsg( "sv_metrics: serving http://%s/metrics\n", adr.ToString() );
 	return true;
 }
 
 bool CMetricsServer::ShouldAcceptSocket( SocketHandle_t hSocket, const netadr_t &netAdr )
 {
+	// Drop non-allowed peers before they can occupy a slot (403 in HandleRequest stays as fallback)
+	if ( !IsAddressAllowed( netAdr ) )
+		return false;
 	// slowloris guard: cap concurrent connections
 	return m_Socket.GetAcceptedSocketCount() < MAX_CONNECTIONS;
 }
 
 void CMetricsServer::OnSocketAccepted( SocketHandle_t hSocket, const netadr_t &netAdr, void **ppData )
 {
+#if defined( OSX ) || defined( __APPLE__ )
+	// MSG_NOSIGNAL does not exist on macOS; suppress SIGPIPE per socket instead
+	int nNoSigPipe = 1;
+	setsockopt( hSocket, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&nNoSigPipe, sizeof( nNoSigPipe ) );
+#endif
 	Connection_t *pConn = new Connection_t;
 	pConn->m_flAcceptTime = Plat_FloatTime();
 	pConn->m_nRecvLen = 0;
@@ -299,6 +338,16 @@ bool CMetricsServer::IsAddressAllowed( const netadr_t &adr ) const
 		return ( nClient >> 24 ) == 127;
 
 	char szList[1024];
+	if ( V_strlen( pList ) >= (int)sizeof( szList ) )
+	{
+		static bool s_bWarned = false;
+		if ( !s_bWarned )
+		{
+			Warning( "sv_metrics: sv_metrics_allow is longer than %d chars, denying all scrapers\n", (int)sizeof( szList ) - 1 );
+			s_bWarned = true;
+		}
+		return false; // fail closed rather than truncating an entry
+	}
 	V_strncpy( szList, pList, sizeof( szList ) );
 
 	char *pCur = szList;
@@ -463,7 +512,7 @@ bool CMetricsServer::FlushSend( SocketHandle_t hSocket, Connection_t *pConn )
 			buf.SeekGet( CUtlBuffer::SEEK_CURRENT, nSent );
 			continue;
 		}
-		if ( nSent < 0 && SocketWouldBlock() )
+		if ( nSent < 0 && MetricsSocketRetry() )
 			return false; // try again next frame
 		return true; // error / peer gone
 	}
@@ -507,7 +556,7 @@ void CMetricsServer::RebuildBodyIfStale()
 	AppendGauge( b, "srcds_players", "gauge", "Connected players excluding SourceTV proxies (bots included).", nPlayers );
 	AppendGauge( b, "srcds_bots", "gauge", "Connected fake clients (bots).", nBots );
 	AppendGauge( b, "srcds_max_players", "gauge", "Maximum number of player slots.", nMaxPlayers );
-	AppendGauge( b, "srcds_connections", "gauge", "Total client connections since the map started.", nConnections );
+	AppendGauge( b, "srcds_connections", "gauge", "Client connections accepted since the current map started (resets to 0 on map change).", nConnections );
 	AppendGauge( b, "srcds_edicts_used", "gauge", "Edicts in use.", nEdicts );
 	AppendGauge( b, "srcds_net_in_bytes_per_second", "gauge", "Average incoming network traffic in bytes per second.", flIn );
 	AppendGauge( b, "srcds_net_out_bytes_per_second", "gauge", "Average outgoing network traffic in bytes per second.", flOut );
@@ -567,7 +616,7 @@ void CMetricsServer::RunFrame()
 		{
 			int nSpace = MAX_REQUEST_BYTES - pConn->m_nRecvLen;
 			int nRecv = recv( hSocket, pConn->m_RecvBuf + pConn->m_nRecvLen, nSpace, 0 );
-			if ( nRecv == 0 || ( nRecv < 0 && !SocketWouldBlock() ) )
+			if ( nRecv == 0 || ( nRecv < 0 && !MetricsSocketRetry() ) )
 			{
 				m_Socket.CloseAcceptedSocket( i );
 				continue;
