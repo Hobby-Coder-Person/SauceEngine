@@ -11,6 +11,7 @@
 #include <windows.h>
 #elif defined(_LINUX)
 #include <stdlib.h>
+#include <unistd.h> // [SEC-OPT] sysconf(_SC_NPROCESSORS_ONLN)
 #elif defined(OSX) || defined(PLATFORM_BSD)
 #include <sys/sysctl.h>
 #endif
@@ -436,6 +437,73 @@ static uint8 LogicalProcessorsPerPackage(void)
 #endif
 }
 
+#if defined(_WIN32) && !defined(_X360)
+// [SEC-OPT] Query real core/thread counts from the OS. The legacy CPUID.1:EBX[23:16] path reports
+// "max addressable IDs" (16/32/128...) on modern CPUs, which made physical = dwNumberOfProcessors / N
+// round to 0 and fall back to 1/1, disabling multithreaded D3D and the queued material system.
+// Functions are resolved at runtime so this builds with old SDKs and runs on pre-Win7 systems.
+// Returns false if the APIs are unavailable, in which case the legacy path is used.
+static bool GetWindowsProcessorCounts( uint32 &nLogical, uint32 &nPhysical )
+{
+	typedef DWORD (WINAPI *PFN_GetActiveProcessorCount)( WORD );
+	typedef BOOL (WINAPI *PFN_GetLogicalProcessorInformationEx)( int /*LOGICAL_PROCESSOR_RELATIONSHIP*/, void *, PDWORD );
+	const WORD kAllProcessorGroups = 0xFFFF;	// ALL_PROCESSOR_GROUPS
+	const int kRelationProcessorCore = 0;		// RelationProcessorCore
+
+	HMODULE hKernel32 = GetModuleHandleA( "kernel32.dll" );
+	if ( !hKernel32 )
+		return false;
+
+	PFN_GetActiveProcessorCount pfnGetActiveProcessorCount =
+		(PFN_GetActiveProcessorCount)GetProcAddress( hKernel32, "GetActiveProcessorCount" );
+	PFN_GetLogicalProcessorInformationEx pfnGetLPIEx =
+		(PFN_GetLogicalProcessorInformationEx)GetProcAddress( hKernel32, "GetLogicalProcessorInformationEx" );
+	if ( !pfnGetActiveProcessorCount || !pfnGetLPIEx )
+		return false;
+
+	DWORD nLog = pfnGetActiveProcessorCount( kAllProcessorGroups );
+	if ( nLog == 0 )
+		return false;
+
+	DWORD cbBuffer = 0;
+	pfnGetLPIEx( kRelationProcessorCore, NULL, &cbBuffer );
+	if ( GetLastError() != ERROR_INSUFFICIENT_BUFFER || cbBuffer == 0 )
+		return false;
+
+	unsigned char *pBuffer = (unsigned char *)malloc( cbBuffer );
+	if ( !pBuffer )
+		return false;
+
+	uint32 nCores = 0;
+	if ( pfnGetLPIEx( kRelationProcessorCore, pBuffer, &cbBuffer ) )
+	{
+		// Each SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX record begins with
+		// { DWORD Relationship; DWORD Size; ... } -- one record per physical core.
+		DWORD offset = 0;
+		while ( offset + 2 * sizeof(DWORD) <= cbBuffer )
+		{
+			const DWORD *pHeader = (const DWORD *)( pBuffer + offset );
+			DWORD recordSize = pHeader[1];
+			if ( recordSize == 0 )
+				break;
+			if ( (int)pHeader[0] == kRelationProcessorCore )
+				++nCores;
+			offset += recordSize;
+		}
+	}
+	free( pBuffer );
+
+	if ( nCores == 0 )
+		return false;
+
+	nLogical = (uint32)nLog;
+	nPhysical = nCores;
+	if ( nLogical < nPhysical )
+		nLogical = nPhysical;
+	return true;
+}
+#endif
+
 #if defined(POSIX)
 // Move this declaration out of the CalculateClockSpeed() function because
 // otherwise clang warns that it is non-obvious whether it is a variable
@@ -509,17 +577,40 @@ const CPUInformation* GetCPUInformation()
 	pi.m_nLogicalProcessors = LogicalProcessorsPerPackage();
 
 #if defined(_WIN32) && !defined( _X360 )
-	SYSTEM_INFO si;
-	ZeroMemory( &si, sizeof(si) );
+	// [SEC-OPT] Prefer OS-reported counts (clamped to 255 for the uint8 fields); legacy path is the fallback.
+	uint32 nWinLogical = 0, nWinPhysical = 0;
+	bool bWinCounts = GetWindowsProcessorCounts( nWinLogical, nWinPhysical );
+	if ( bWinCounts )
+	{
+		pi.m_nLogicalProcessors  = (uint8)MIN( nWinLogical, 255u );
+		pi.m_nPhysicalProcessors = (uint8)MIN( nWinPhysical, 255u );
+	}
+	else
+	{
+		SYSTEM_INFO si;
+		ZeroMemory( &si, sizeof(si) );
 
-	GetSystemInfo( &si );
+		GetSystemInfo( &si );
 
-	pi.m_nPhysicalProcessors = (unsigned char)(si.dwNumberOfProcessors / pi.m_nLogicalProcessors);
-	pi.m_nLogicalProcessors = (unsigned char)(pi.m_nLogicalProcessors * pi.m_nPhysicalProcessors);
+		// [SEC-OPT] Guard against a 0 per-package count (divide by zero) from CPUID.
+		if ( pi.m_nLogicalProcessors == 0 )
+			pi.m_nLogicalProcessors = 1;
 
-	// Make sure I always report at least one, when running WinXP with the /ONECPU switch, 
+		pi.m_nPhysicalProcessors = (unsigned char)(si.dwNumberOfProcessors / pi.m_nLogicalProcessors);
+		pi.m_nLogicalProcessors = (unsigned char)(pi.m_nLogicalProcessors * pi.m_nPhysicalProcessors);
+
+		// [SEC-OPT] If the CPUID-derived per-package value was bogus (e.g. "max addressable IDs" larger
+		// than the processor count) physical rounds to 0; report the OS processor count instead of 1/1.
+		if ( pi.m_nPhysicalProcessors == 0 && si.dwNumberOfProcessors > 0 )
+		{
+			pi.m_nPhysicalProcessors = (uint8)MIN( (uint32)si.dwNumberOfProcessors, 255u );
+			pi.m_nLogicalProcessors  = pi.m_nPhysicalProcessors;
+		}
+	}
+
+	// Make sure I always report at least one, when running WinXP with the /ONECPU switch,
 	// it likes to report 0 processors for some reason.
-	if ( pi.m_nPhysicalProcessors == 0 && pi.m_nLogicalProcessors == 0 )
+	if ( pi.m_nPhysicalProcessors == 0 || pi.m_nLogicalProcessors == 0 )
 	{
 		pi.m_nPhysicalProcessors = 1;
 		pi.m_nLogicalProcessors  = 1;
@@ -575,14 +666,29 @@ const CPUInformation* GetCPUInformation()
 			}
 		}
 		fclose( fpCpuInfo );
-		pi.m_nLogicalProcessors = MAX( 1, nLogicalProcs );
-		pi.m_nPhysicalProcessors = MAX( 1, nKnownIdCount );
+		// [SEC-OPT] Prefer the online CPU count from the OS (the "processor" lines can be missing or
+		// list offline CPUs), and on ARM/Android /proc/cpuinfo has no "physical id"/"core id", which
+		// used to report a single physical core; fall back to the logical count there.
+		long nOnline = sysconf( _SC_NPROCESSORS_ONLN );
+		if ( nOnline > 0 )
+			nLogicalProcs = (int)nOnline;
+		if ( nKnownIdCount == 0 || nKnownIdCount > nLogicalProcs )
+			nKnownIdCount = nLogicalProcs;
+		// [SEC-OPT] Clamp to 255 for the uint8 fields (256 logical CPUs used to wrap to 0).
+		pi.m_nLogicalProcessors = (uint8)MIN( 255, MAX( 1, nLogicalProcs ) );
+		pi.m_nPhysicalProcessors = (uint8)MIN( 255, MAX( 1, nKnownIdCount ) );
 	}
 	else
 	{
-		pi.m_nPhysicalProcessors = 1;
-		pi.m_nLogicalProcessors  = 1;
-		Assert( !"couldn't read cpu information from /proc/cpuinfo" );
+		// [SEC-OPT] /proc/cpuinfo may be unreadable (e.g. sandboxed Android); ask the OS instead.
+		long nOnline = sysconf( _SC_NPROCESSORS_ONLN );
+		if ( nOnline < 1 )
+		{
+			nOnline = 1;
+			Assert( !"couldn't read cpu information from /proc/cpuinfo" );
+		}
+		pi.m_nPhysicalProcessors = (uint8)MIN( 255L, nOnline );
+		pi.m_nLogicalProcessors  = (uint8)MIN( 255L, nOnline );
 	}
 #elif defined(OSX) || defined(PLATFORM_BSD)
 	int mib[2], num_cpu = 1;
@@ -610,6 +716,12 @@ const CPUInformation* GetCPUInformation()
 	pi.m_b3DNow        = Check3DNowTechnology();
 	pi.m_szProcessorID = (tchar*)GetProcessorVendorId();
 	pi.m_bHT		   = HTSupported();
+#if defined(_WIN32) && !defined( _X360 )
+	// [SEC-OPT] With real OS counts, SMT is in use exactly when there are more threads than cores
+	// (the CPUID HT bit is Intel-only and says nothing about whether SMT is enabled).
+	if ( bWinCounts )
+		pi.m_bHT = pi.m_nLogicalProcessors > pi.m_nPhysicalProcessors;
+#endif
 
 	uint32 eax, ebx, edx, ecx;
 	if (cpuid(1, eax, ebx, ecx, edx))

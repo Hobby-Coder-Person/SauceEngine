@@ -35,12 +35,52 @@
 #include "vgui_baseui_interface.h"
 #endif
 #include "tier0/etwprof.h"
+#if defined( _WIN32 ) && !defined( _X360 )
+#include "winlite.h" // [SEC-OPT] waitable timer for the frame limiter
+#endif
 
 // memdbgon must be the last include file in a .cpp file!!!
 #include "tier0/memdbgon.h"
 
 #ifdef POSIX
 #include <signal.h>
+#endif
+
+#if defined( _WIN32 ) && !defined( _X360 )
+//-----------------------------------------------------------------------------
+// [SEC-OPT] Sleep using a high-resolution waitable timer (Windows 10 1803+), which wakes within
+// ~0.5 ms instead of rounding up to the scheduler tick like Sleep(). Returns false if the timer
+// is unavailable so the caller can fall back to ThreadSleep. Only used from the main thread.
+//-----------------------------------------------------------------------------
+static bool Sys_HighResSleepMS( int nMilliseconds )
+{
+	typedef HANDLE (WINAPI *PFN_CreateWaitableTimerExW)( LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD );
+	const DWORD kCreateWaitableTimerHighResolution = 0x00000002;	// CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+	const DWORD kTimerAllAccess = 0x1F0003;							// TIMER_ALL_ACCESS
+
+	static bool s_bTried = false;
+	static HANDLE s_hTimer = NULL;
+	if ( !s_bTried )
+	{
+		s_bTried = true;
+		HMODULE hKernel32 = GetModuleHandleA( "kernel32.dll" );
+		PFN_CreateWaitableTimerExW pfnCreate = hKernel32 ?
+			(PFN_CreateWaitableTimerExW)GetProcAddress( hKernel32, "CreateWaitableTimerExW" ) : NULL;
+		if ( pfnCreate )
+			s_hTimer = pfnCreate( NULL, NULL, kCreateWaitableTimerHighResolution, kTimerAllAccess );
+	}
+
+	if ( !s_hTimer )
+		return false;
+
+	LARGE_INTEGER dueTime;
+	dueTime.QuadPart = -(LONGLONG)nMilliseconds * 10000;	// relative, in 100 ns units
+	if ( !SetWaitableTimer( s_hTimer, &dueTime, 0, NULL, NULL, FALSE ) )
+		return false;
+
+	WaitForSingleObject( s_hTimer, INFINITE );
+	return true;
+}
 #endif
 
 //-----------------------------------------------------------------------------
@@ -358,7 +398,13 @@ void CEngine::Frame( void )
 			// Calculate how long we need to wait.
 			int nSleepMS = (int)( ( m_flMinFrameTime - m_flFrameTime ) * 1000 - fBusyWaitMS );
 			if ( nSleepMS > 0 )
-				ThreadSleep( nSleepMS );
+			{
+#if defined( _WIN32 ) && !defined( _X360 )
+				// [SEC-OPT] Precise high-resolution timer wait; ThreadSleep fallback on older Windows.
+				if ( !Sys_HighResSleepMS( nSleepMS ) )
+#endif
+					ThreadSleep( nSleepMS );
+			}
 
 			// Go back to the top of the loop and see if it is time yet.
 		}

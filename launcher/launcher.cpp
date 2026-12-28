@@ -1191,6 +1191,44 @@ static const char *BuildCommand()
 
 extern void InitGL4ES();
 
+#if defined( _WIN32 ) && !defined( _X360 )
+// [SEC-OPT] Raise the Windows timer resolution to 1 ms for the lifetime of LauncherMain. With the
+// default ~15.6 ms granularity, Sleep() in the fps_max frame limiter and in thread waits overshoots
+// badly, causing frame pacing jitter. winmm is resolved at runtime so no extra link dependency is
+// needed (works with MSVC and MinGW alike); if it is unavailable this silently does nothing.
+// RAII so every return path from LauncherMain restores the previous resolution.
+class CLauncherTimerResolution
+{
+public:
+	CLauncherTimerResolution() : m_hWinMM( NULL ), m_pfnEndPeriod( NULL )
+	{
+		typedef UINT (WINAPI *PFN_TimePeriod)( UINT );
+		m_hWinMM = LoadLibraryA( "winmm.dll" );
+		if ( !m_hWinMM )
+			return;
+		PFN_TimePeriod pfnBegin = (PFN_TimePeriod)GetProcAddress( m_hWinMM, "timeBeginPeriod" );
+		PFN_TimePeriod pfnEnd = (PFN_TimePeriod)GetProcAddress( m_hWinMM, "timeEndPeriod" );
+		if ( pfnBegin && pfnEnd && pfnBegin( 1 ) == 0 /* TIMERR_NOERROR */ )
+		{
+			m_pfnEndPeriod = (void *)pfnEnd;
+		}
+	}
+	~CLauncherTimerResolution()
+	{
+		if ( m_pfnEndPeriod )
+		{
+			typedef UINT (WINAPI *PFN_TimePeriod)( UINT );
+			((PFN_TimePeriod)m_pfnEndPeriod)( 1 );
+		}
+		if ( m_hWinMM )
+			FreeLibrary( m_hWinMM );
+	}
+private:
+	HMODULE m_hWinMM;
+	void *m_pfnEndPeriod;
+};
+#endif
+
 //-----------------------------------------------------------------------------
 // Purpose: The real entry point for the application
 // Input  : hInstance - 
@@ -1205,6 +1243,9 @@ DLL_EXPORT int LauncherMain( HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR
 DLL_EXPORT int LauncherMain( int argc, char **argv )
 #endif
 {
+#if defined( _WIN32 ) && !defined( _X360 )
+	CLauncherTimerResolution timerResolution; // [SEC-OPT] 1 ms timer resolution until LauncherMain returns
+#endif
 #if (defined(LINUX) || defined(PLATFORM_BSD)) && !defined ANDROID
 	// Temporary fix to stop us from crashing in printf/sscanf functions that don't expect
 	//  localization to mess with your "." and "," float seperators. Mac OSX also sets LANG

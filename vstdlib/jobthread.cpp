@@ -315,8 +315,8 @@ public:
 		}
 		else
 		{
-			// Cap the GlobPool threads at 4.
-			startParams.nThreadsMax = 4;
+			// [SEC-OPT] Cap the GlobPool threads at 8 (was 4) so modern CPUs get more workers.
+			startParams.nThreadsMax = 8;
 		}
 		return CThreadPool::Start( startParams, "Glob" );
 	}
@@ -915,14 +915,15 @@ bool CThreadPool::Start( const ThreadPoolStartParams_t &startParams, const char 
 		}
 		else
 		{
-			nThreads = ( ci.m_nLogicalProcessors / (( ci.m_bHT ) ? 2 : 1) ) - 1; // One per
-			if ( IsPC() )
+			// [SEC-OPT] One worker per physical core minus the main thread, clamped to [1, 8]. The old
+			// hard cap of 3 dates from 2007-era quad cores; tier0 now reports real core counts.
+			nThreads = (int)ci.m_nPhysicalProcessors - 1;
+			if ( nThreads < 1 )
+				nThreads = 1;
+			if ( IsPC() && nThreads > 8 )
 			{
-				if ( nThreads > 3 )
-				{
-					DevMsg( "Defaulting to limit of 3 worker threads, use -threads on command line if want more\n" ); // Current >4 processor configs don't really work so well, probably due to cache issues? (toml 7/12/2007)
-					nThreads = 3;
-				}
+				DevMsg( "Defaulting to limit of 8 worker threads, use -threads on command line if want more\n" );
+				nThreads = 8;
 			}
 		}
 
