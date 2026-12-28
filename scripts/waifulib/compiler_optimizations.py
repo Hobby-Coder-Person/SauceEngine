@@ -135,7 +135,7 @@ def options(opt):
 
 	# [SEC-OPT] opt-in optimization options, defaults keep stock behaviour
 	grp.add_option('--simd', action = 'store', dest = 'SIMD', type = 'choice', choices = VALID_SIMD, default = 'default',
-		help = 'x86 SIMD baseline applied to ALL targets: %s [default: %%default]' % ', '.join(VALID_SIMD))
+		help = 'x86 SIMD baseline applied to ALL targets: %s. Client and server (and any build they play with) MUST use the same --simd, or prediction may mismatch [default: %%default]' % ', '.join(VALID_SIMD))
 
 	grp.add_option('--pgo', action = 'store', dest = 'PGO', type = 'choice', choices = VALID_PGO, default = 'off',
 		help = 'MSVC profile guided optimization (requires --enable-lto): %s [default: %%default]' % ', '.join(VALID_PGO))
@@ -247,10 +247,16 @@ def get_simd_flags(conf):
 		if simd == 'sse2':
 			# x64 always has SSE2, /arch:SSE2 is x86 only
 			return ['/arch:SSE2'] if cpu == 'x86' else []
-		return {'avx': ['/arch:AVX'], 'avx2': ['/arch:AVX2']}[simd]
+		if simd == 'avx2':
+			# [SEC-OPT] MSVC has no switch to disable FMA contraction under /fp:fast (which the engine uses),
+			# and /arch:AVX2 lets it emit FMA, changing float results. Fall back to /arch:AVX (no FMA).
+			Logs.warn('WARNING: --simd=avx2 on MSVC uses /arch:AVX: FMA contraction can\'t be disabled under /fp:fast')
+			return ['/arch:AVX']
+		return ['/arch:AVX']
 
 	return {
 		'sse2': ['-msse2'],
 		'avx':  ['-mavx'],
-		'avx2': ['-mavx2', '-mfma', '-mf16c', '-mbmi', '-mbmi2', '-mlzcnt', '-mmovbe'] # ~x86-64-v3, works on older GCC/Clang too
+		# ~x86-64-v3, works on older GCC/Clang too; -ffp-contract=off keeps FMA from changing float results
+		'avx2': ['-mavx2', '-mfma', '-mf16c', '-mbmi', '-mbmi2', '-mlzcnt', '-mmovbe', '-ffp-contract=off']
 	}[simd]

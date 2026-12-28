@@ -169,14 +169,20 @@ def sec_adjust_projects(lst, physics):
 
 	return lst
 
+# [SEC-OPT] only these additions may be skipped when their folder is missing
+SEC_OPTIONAL_PROJECTS = ['recastnav', 'jolt', 'vphysics_jolt']
+
 def sec_filter_existing(conf, lst):
-	'''[SEC-OPT] Skip listed folders that don't exist yet, instead of breaking configure'''
+	'''[SEC-OPT] Skip missing optional additions; anything else behaves as before (fails in recurse).
+	With --physics=jolt a missing jolt/vphysics_jolt is a configure error.'''
 	out = []
 	for p in lst:
-		if os.path.isdir(os.path.join(conf.path.abspath(), p)):
-			out.append(p)
-		else:
+		if p in SEC_OPTIONAL_PROJECTS and not os.path.isdir(os.path.join(conf.path.abspath(), p)):
+			if conf.env.PHYSICS == 'jolt' and p in ['jolt', 'vphysics_jolt']:
+				conf.fatal('--physics=jolt requested, but folder \'%s\' does not exist' % p)
 			conf.msg('--X %s' % p, 'folder not found, skipped', color='YELLOW')
+			continue
+		out.append(p)
 	return out
 
 @Configure.conf
@@ -695,7 +701,7 @@ def build(bld):
 		bld.install_files(bld.env.LIBDIR, [sdl_path])
 
 	# [SEC-OPT] use exactly the list configure() recursed into
-	if bld.env.SEC_PROJECT_LIST:
+	if 'SEC_PROJECT_LIST' in bld.env:
 		bld.add_subproject(bld.env.SEC_PROJECT_LIST)
 		return
 
