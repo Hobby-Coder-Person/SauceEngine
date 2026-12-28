@@ -1,0 +1,72 @@
+#! /usr/bin/env python
+# encoding: utf-8
+# [SEC-RECAST] Recast/Detour navigation library (zlib license, see License.txt)
+
+from waflib import Utils
+import os
+
+top = '.'
+PROJECT_NAME = 'recastnav'
+
+def options(opt):
+	# stub
+	return
+
+def configure(conf):
+	return
+
+def build(bld):
+	source = [
+		'Recast/Source/Recast.cpp',
+		'Recast/Source/RecastAlloc.cpp',
+		'Recast/Source/RecastArea.cpp',
+		'Recast/Source/RecastAssert.cpp',
+		'Recast/Source/RecastContour.cpp',
+		'Recast/Source/RecastFilter.cpp',
+		'Recast/Source/RecastLayers.cpp',
+		'Recast/Source/RecastMesh.cpp',
+		'Recast/Source/RecastMeshDetail.cpp',
+		'Recast/Source/RecastRasterization.cpp',
+		'Recast/Source/RecastRegion.cpp',
+		'Detour/Source/DetourAlloc.cpp',
+		'Detour/Source/DetourAssert.cpp',
+		'Detour/Source/DetourCommon.cpp',
+		'Detour/Source/DetourNavMesh.cpp',
+		'Detour/Source/DetourNavMeshBuilder.cpp',
+		'Detour/Source/DetourNavMeshQuery.cpp',
+		'Detour/Source/DetourNode.cpp',
+		'DetourCrowd/Source/DetourCrowd.cpp',
+		'DetourCrowd/Source/DetourLocalBoundary.cpp',
+		'DetourCrowd/Source/DetourObstacleAvoidance.cpp',
+		'DetourCrowd/Source/DetourPathCorridor.cpp',
+		'DetourCrowd/Source/DetourPathQueue.cpp',
+		'DetourCrowd/Source/DetourProximityGrid.cpp',
+		'DetourTileCache/Source/DetourTileCache.cpp',
+		'DetourTileCache/Source/DetourTileCacheBuilder.cpp',
+		'fastlz/fastlz.c'
+	]
+
+	includes = [
+		'Recast/Include',
+		'Detour/Include',
+		'DetourCrowd/Include',
+		'DetourTileCache/Include',
+		'fastlz'
+	]
+
+	defines = []
+
+	libs = []
+
+	bld.stlib(
+		source   = source,
+		target   = PROJECT_NAME,
+		name     = PROJECT_NAME,
+		features = 'c cxx',
+		includes = includes,
+		export_includes = includes,
+		defines  = defines,
+		use      = libs,
+		subsystem = bld.env.MSVC_SUBSYSTEM,
+		idx      = bld.get_taskgen_count()
+	)

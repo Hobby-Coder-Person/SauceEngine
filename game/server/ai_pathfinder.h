@@ -81,6 +81,8 @@ public:
 	// --------------------------------
 	
 	virtual AI_Waypoint_t *BuildNodeRoute( const Vector &vStart, const Vector &vEnd, int buildFlags, float goalTolerance );
+	// [SEC-RECAST] Ground route over the Recast/Detour navmesh (NULL if no navmesh or no full path)
+	virtual AI_Waypoint_t *BuildRecastRoute( const Vector &vStart, const Vector &vEnd, int buildFlags, float goalTolerance );
 	virtual AI_Waypoint_t *BuildLocalRoute( const Vector &vStart, const Vector &vEnd, CBaseEntity const *pTarget, int endFlags, int nodeID, int buildFlags, float goalTolerance);
 	virtual AI_Waypoint_t *BuildRadialRoute( const Vector &vStartPos, const Vector &vCenterPos, const Vector &vGoalPos, float flRadius, float flArc, float flStepDist, bool bClockwise, float goalTolerance, bool bAirRoute );	
 	

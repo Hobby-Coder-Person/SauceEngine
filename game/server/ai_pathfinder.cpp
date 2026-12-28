@@ -21,6 +21,7 @@
 #include "ai_dynamiclink.h"
 #include "ai_hint.h"
 #include "bitstring.h"
+#include "recast/recast_navmesh.h"	// [SEC-RECAST]
 
 //@todo: bad dependency!
 #include "ai_navigator.h"
@@ -1385,6 +1386,64 @@ AI_Waypoint_t *CAI_Pathfinder::BuildLocalRoute(const Vector &vStart, const Vecto
 
 ConVar ai_no_local_paths( "ai_no_local_paths", "0" );
 
+// [SEC-RECAST] Recast/Detour navmesh routing for ground NPCs
+ConVar ai_use_recast( "ai_use_recast", "1", FCVAR_NONE, "Recast navmesh routes for ground NPCs: 0 = off, 1 = fallback when the node route fails or the map has no nodes, 2 = prefer Recast before nodes" );
+
+//-----------------------------------------------------------------------------
+// [SEC-RECAST] Purpose: Builds a ground route along the Recast navmesh.
+//			Returns NULL when no navmesh is loaded, the NPC does not fit the
+//			navmesh agent, or only a partial path exists.
+//-----------------------------------------------------------------------------
+AI_Waypoint_t *CAI_Pathfinder::BuildRecastRoute( const Vector &vStart, const Vector &vEnd, int buildFlags, float goalTolerance )
+{
+	if ( !( buildFlags & bits_BUILD_GROUND ) || ( buildFlags & ( bits_BUILD_FLY | bits_BUILD_CLIMB ) ) )
+		return NULL;
+
+	if ( !g_RecastNav.IsLoaded() )
+		return NULL;
+
+	// The navmesh is baked for one agent size; skip NPCs that do not fit it.
+	const RecastBuildParams &params = g_RecastNav.GetBuildParams();
+	if ( GetHullWidth() > params.agentRadius * 2.0f + 8.0f || GetHullHeight() > params.agentHeight + 8.0f )
+		return NULL;
+
+	AI_PROFILE_SCOPE( CAI_Pathfinder_BuildRecastRoute );
+
+	CUtlVector<Vector> points;
+	bool bPartial = false;
+	if ( !g_RecastNav.FindPath( vStart, vEnd, points, &bPartial ) || bPartial || points.Count() < 1 )
+		return NULL;
+
+	// The navmesh end must actually reach the goal (goal may sit slightly off-mesh)
+	const Vector &vMeshEnd = points.Tail();
+	const float flTolerance = MAX( goalTolerance, params.agentRadius * 2.0f + 12.0f );
+	if ( ( vMeshEnd - vEnd ).Length2D() > flTolerance || fabsf( vMeshEnd.z - vEnd.z ) > params.agentHeight )
+		return NULL;
+
+	// points[0] is the start position; emit the rest as waypoints
+	AI_Waypoint_t *pFirst = NULL;
+	AI_Waypoint_t *pPrev = NULL;
+	for ( int i = 1; i < points.Count(); ++i )
+	{
+		const bool bLast = ( i == points.Count() - 1 );
+		AI_Waypoint_t *pWaypoint = new AI_Waypoint_t( bLast ? vEnd : points[i], 0, NAV_GROUND,
+			bLast ? bits_WP_TO_GOAL : bits_WP_TO_DETOUR, NO_NODE );
+		if ( pPrev )
+			pPrev->SetNext( pWaypoint );
+		else
+			pFirst = pWaypoint;
+		pPrev = pWaypoint;
+	}
+
+	if ( !pFirst )
+	{
+		pFirst = new AI_Waypoint_t( vEnd, 0, NAV_GROUND, bits_WP_TO_GOAL, NO_NODE );
+	}
+
+	DbgNavMsg1( GetOuter(), "Recast pathfind succeeded: %d waypoints\n", points.Count() - 1 );
+	return pFirst;
+}
+
 AI_Waypoint_t *CAI_Pathfinder::BuildRoute( const Vector &vStart, const Vector &vEnd, CBaseEntity *pTarget, float goalTolerance, Navigation_t curNavType, bool bLocalSucceedOnWithinTolerance )
 {
 	int buildFlags = 0;
@@ -1426,10 +1485,23 @@ AI_Waypoint_t *CAI_Pathfinder::BuildRoute( const Vector &vStart, const Vector &v
 								  buildFlags, goalTolerance);
 	}
 
+	// [SEC-RECAST] ai_use_recast 2: prefer the Recast navmesh over the node graph
+	const int nRecastMode = ai_use_recast.GetInt();
+	if ( !pResult && nRecastMode == 2 )
+	{
+		pResult = BuildRecastRoute( vStart, vEnd, buildFlags, goalTolerance );
+	}
+
 	//  If the fails, try a node route
 	if ( !pResult )
 	{
 		pResult = BuildNodeRoute( vStart, vEnd, buildFlags, goalTolerance );
+	}
+
+	// [SEC-RECAST] ai_use_recast 1: fall back to Recast when the node route fails (or the map has no nodes)
+	if ( !pResult && nRecastMode == 1 )
+	{
+		pResult = BuildRecastRoute( vStart, vEnd, buildFlags, goalTolerance );
 	}
 
 	m_bIgnoreStaleLinks = false;

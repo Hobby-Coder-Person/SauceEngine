@@ -50,12 +50,20 @@ def build(bld):
 		'../../common',
 		'../../public/tier0',
 		'../../public/tier1',
-		'../../public'
+		'../../public',
+		# [SEC-RECAST] Recast/Detour navmesh
+		'recast',
+		'../../recastnav/Recast/Include',
+		'../../recastnav/Detour/Include',
+		'../../recastnav/DetourCrowd/Include',
+		'../../recastnav/DetourTileCache/Include',
+		'../../recastnav/fastlz'
 	]
 
 	defines = []
 
 	libs = ['tier0','particles','dmxloader','tier1','tier2','tier3','mathlib','vstdlib','choreoobjects','steam_api']
+	libs += ['recastnav'] # [SEC-RECAST]
 	if bld.env.DEST_OS == 'win32':
 		libs += ['USER32']
 
@@ -64,6 +72,14 @@ def build(bld):
 		install_path += '/'+bld.env.GAMES+'/bin'
 
 	source = game["sources"] + ['../../public/tier0/memoverride.cpp']
+
+	# [SEC-RECAST] Recast/Detour navmesh integration
+	source += [
+		'recast/recast_geometry.cpp',
+		'recast/recast_builder.cpp',
+		'recast/recast_navmesh.cpp',
+		'recast/recast_debugdraw.cpp'
+	]
 	includes += game["includes"]
 	defines = game["defines"]
 
