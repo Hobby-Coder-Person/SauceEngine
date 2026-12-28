@@ -13,9 +13,18 @@
 #include "mathlib/vector.h"
 #if defined(__arm__) || defined(__aarch64__)
 #include "sse2neon.h"
+#else
+#include <xmmintrin.h>	// [SEC-OPT] intrinsics for the non-asm paths (MSVC x64 has no __SSE__/_M_IX86_FP)
 #endif
 
 #include "sse.h"
+
+// [SEC-OPT] MSVC-style inline _asm is only available on 32-bit MSVC. Everywhere else
+// (MSVC x64, MinGW, POSIX) the sqrt/rsqrt/normalize/InvRSquared routines below use
+// intrinsics or GNU asm, so they are now built for 64-bit Windows too.
+#if defined(_WIN32) && !defined(COMPILER_MSVC64) && !defined(_WIN64)
+#define SSE_MSVC_INLINE_ASM 1
+#endif
 
 // memdbgon must be the last include file in a .cpp file!!!
 #include "tier0/memdbgon.h"
@@ -84,6 +93,8 @@ _PS_CONST(sincos_p3, -0.468175413106023168e-2f);
 void  __cdecl _SSE_VectorMA( const float *start, float scale, const float *direction, float *dest );
 #endif
 
+#endif // !COMPILER_MSVC64 -- [SEC-OPT] the routines below are also built for MSVC x64
+
 //-----------------------------------------------------------------------------
 // SSE implementations of optimized routines:
 //-----------------------------------------------------------------------------
@@ -91,13 +102,13 @@ float _SSE_Sqrt(float x)
 {
 	Assert( s_bMathlibInitialized );
 	float	root = 0.f;
-#ifdef _WIN32
+#ifdef SSE_MSVC_INLINE_ASM
 	_asm
 	{
 		sqrtss		xmm0, x
 		movss		root, xmm0
 	}
-#elif POSIX
+#else // [SEC-OPT] intrinsic path: POSIX, MSVC x64, ARM (sse2neon)
 	_mm_store_ss( &root, _mm_sqrt_ss( _mm_load_ss( &x ) ) );
 #endif
 	return root;
@@ -122,7 +133,7 @@ float _SSE_RSqrtAccurate(float x)
 }
 #else
 
-#ifdef POSIX
+#ifndef SSE_MSVC_INLINE_ASM // [SEC-OPT] also needed by the MSVC x64 intrinsic path
 const __m128  f3  = _mm_set_ss(3.0f);  // 3 as SSE value
 const __m128  f05 = _mm_set_ss(0.5f);  // 0.5 as SSE value
 #endif
@@ -131,7 +142,7 @@ const __m128  f05 = _mm_set_ss(0.5f);  // 0.5 as SSE value
 float _SSE_RSqrtAccurate(float a)
 {
 
-#ifdef _WIN32
+#ifdef SSE_MSVC_INLINE_ASM
 	float x;
 	float half = 0.5f;
 	float three = 3.f;
@@ -153,7 +164,7 @@ float _SSE_RSqrtAccurate(float a)
 	}
 
 	return x;
-#elif POSIX	
+#else // [SEC-OPT] intrinsic path: POSIX, MSVC x64, ARM (sse2neon)
 	__m128  xx = _mm_load_ss( &a );
     __m128  xr = _mm_rsqrt_ss( xx );
     __m128  xt;
@@ -166,8 +177,6 @@ float _SSE_RSqrtAccurate(float a)
 	
     _mm_store_ss( &a, xr );
     return a;
-#else
-	#error "Not Implemented"
 #endif
 
 }
@@ -182,7 +191,7 @@ float _SSE_RSqrtFast(float x)
 	float rroot;
 #if defined(__arm__) || defined(__aarch64__)
         rroot = _SSE_RSqrtAccurate(x);
-#elif _WIN32
+#elif defined( SSE_MSVC_INLINE_ASM )
 	_asm
 	{
 		rsqrtss	xmm0, x
@@ -191,7 +200,8 @@ float _SSE_RSqrtFast(float x)
 #elif POSIX
 	__asm__ __volatile__( "rsqrtss %0, %1" : "=x" (rroot) : "x" (x) );
 #else
-#error
+	// [SEC-OPT] MSVC x64 / non-POSIX x86: same single rsqrtss via intrinsic
+	_mm_store_ss( &rroot, _mm_rsqrt_ss( _mm_load_ss( &x ) ) );
 #endif
 
 	return rroot;
@@ -222,7 +232,7 @@ float FASTCALL _SSE_VectorNormalize (Vector& vec)
 		r[0] = v[0] * rsqrt;
 		r[1] = v[1] * rsqrt;
 		r[2] = v[2] * rsqrt;
-#elif _WIN32
+#elif defined( SSE_MSVC_INLINE_ASM )
 	_asm
 		{
 			mov			eax, v
@@ -273,7 +283,17 @@ float FASTCALL _SSE_VectorNormalize (Vector& vec)
             : "xmm1", "xmm2", "xmm3", "xmm4"
  		);
 #else
-	#error "Not Implemented"
+		// [SEC-OPT] MSVC x64: intrinsic equivalent of the asm above (same op order:
+		// ((x*x + y*y) + z*z), sqrtss, rcpss, multiply). Loads only 3 floats.
+		__m128 xx = _mm_load_ss( &v[0] );
+		__m128 yy = _mm_load_ss( &v[1] );
+		__m128 zz = _mm_load_ss( &v[2] );
+		__m128 sum = _mm_add_ss( _mm_add_ss( _mm_mul_ss( xx, xx ), _mm_mul_ss( yy, yy ) ), _mm_mul_ss( zz, zz ) );
+		__m128 root = _mm_sqrt_ss( sum );
+		_mm_store_ss( &radius, root );
+		__m128 rcp = _mm_rcp_ss( root );
+		rcp = _mm_shuffle_ps( rcp, rcp, 0 );
+		_mm_store_ps( r, _mm_mul_ps( _mm_setr_ps( v[0], v[1], v[2], 0.0f ), rcp ) );
 #endif
 		vec.x = result[0];
 		vec.y = result[1];
@@ -298,7 +318,7 @@ float _SSE_InvRSquared(const float* v)
 	float	inv_r2 = 1.f;
 #if defined(__arm__) || defined(__aarch64__)
 	return _SSE_RSqrtAccurate( FLT_EPSILON + v[0] * v[0] + v[1] * v[1] + v[2] * v[2] );
-#elif _WIN32
+#elif defined( SSE_MSVC_INLINE_ASM )
 	_asm { // Intel SSE only routine
 		mov			eax, v
 		movss		xmm5, inv_r2		// x5 = 1.0, 0, 0, 0
@@ -341,11 +361,21 @@ float _SSE_InvRSquared(const float* v)
         : "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"
  		);
 #else
-	#error "Not Implemented"
+	{
+		// [SEC-OPT] MSVC x64: intrinsic equivalent of the asm above
+		// (rcpss( max( (x*x + y*y) + z*z, 1.0 ) )). Loads only 3 floats.
+		__m128 xx = _mm_load_ss( &v[0] );
+		__m128 yy = _mm_load_ss( &v[1] );
+		__m128 zz = _mm_load_ss( &v[2] );
+		__m128 sum = _mm_add_ss( _mm_add_ss( _mm_mul_ss( xx, xx ), _mm_mul_ss( yy, yy ) ), _mm_mul_ss( zz, zz ) );
+		_mm_store_ss( &inv_r2, _mm_rcp_ss( _mm_max_ss( sum, _mm_load_ss( &inv_r2 ) ) ) );
+	}
 #endif
 
 	return inv_r2;
 }
+
+#ifndef COMPILER_MSVC64 // [SEC-OPT] SinCos/cos/VectorMA below still use MSVC asm: x64 keeps generic C
 
 
 #ifdef POSIX

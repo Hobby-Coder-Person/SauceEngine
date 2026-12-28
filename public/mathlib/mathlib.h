@@ -20,6 +20,8 @@
 #if defined(__i386__) || defined(_M_IX86)
 // For MMX intrinsics
 #include <xmmintrin.h>
+#elif defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h> // [SEC-OPT] _mm_cvtss_si64 for RoundFloatToUnsignedLong
 #endif
 
 // XXX remove me
@@ -418,8 +420,9 @@ void inline SinCos( float radians, float *sine, float *cosine )
 		fstp DWORD PTR [eax]
 	}
 #elif defined( PLATFORM_WINDOWS_PC64 )
-	*sine = sin( radians );
-	*cosine = cos( radians );
+	// [SEC-OPT] float versions: avoids float->double->float round trips
+	*sine = sinf( radians );
+	*cosine = cosf( radians );
 #elif defined( OSX )
     __sincosf(radians, sine, cosine);
 #elif defined( POSIX )
@@ -1235,6 +1238,10 @@ FORCEINLINE unsigned long RoundFloatToUnsignedLong(float f)
 #else  // !X360
 #if defined(__arm__) || defined(__aarch64__)
         return (unsigned long)(f + 0.5f);
+#elif defined( PLATFORM_WINDOWS_PC64 ) && ( defined( _M_X64 ) || defined( __x86_64__ ) )
+	// [SEC-OPT] cvtss2si (MXCSR default = round-to-nearest-even), same rounding as the
+	// 32-bit fistp path; low 32 bits of the 64-bit result like the fistp qword path.
+	return (unsigned long)_mm_cvtss_si64( _mm_set_ss( f ) );
 #elif defined( PLATFORM_WINDOWS_PC64 )
 	uint nRet = ( uint ) f;
 	if ( nRet & 1 )

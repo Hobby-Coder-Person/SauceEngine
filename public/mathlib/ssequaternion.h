@@ -40,6 +40,13 @@
 // permitted only on 360, as we've done careful tuning on its Altivec math:
 #ifdef _X360
 #define ALLOW_SIMD_QUATERNION_MATH 1  // not on PC!
+#elif defined( SOURCE_SIMD_QUATERNION ) && !defined(__arm__) && !defined(__aarch64__) && \
+	( defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__) || ( defined(_M_IX86_FP) && _M_IX86_FP >= 2 ) )
+// [SEC-OPT] opt-in only (-DSOURCE_SIMD_QUATERNION): the comment above dates from when PC
+// builds were x87; with native SSE2 (always true on x86-64) the PC SSE implementations
+// below are usable. Off by default. Changes bone-blend results in the last bits vs. the
+// scalar path, so client and server must be built with the same setting.
+#define ALLOW_SIMD_QUATERNION_MATH 1
 #endif
 
 
@@ -58,7 +65,8 @@ FORCEINLINE fltx4 LoadAlignedSIMD( const QuaternionAligned & pSIMD )
 
 FORCEINLINE fltx4 LoadAlignedSIMD( const QuaternionAligned * RESTRICT pSIMD )
 {
-	fltx4 retval = LoadAlignedSIMD( pSIMD );
+	// [SEC-OPT] was LoadAlignedSIMD( pSIMD ): resolved to itself (infinite recursion)
+	fltx4 retval = LoadAlignedSIMD( pSIMD->Base() );
 	return retval;
 }
 

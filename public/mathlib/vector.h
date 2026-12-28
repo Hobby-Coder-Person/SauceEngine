@@ -26,6 +26,10 @@
 #define USE_SSE
 // For MMX intrinsics
 #include <xmmintrin.h>
+#elif defined(_M_X64) || defined(__x86_64__)
+// [SEC-OPT] x86-64 always has SSE2: pull in the SSE intrinsics for the inline
+// VectorNormalize path below, without defining USE_SSE (that drags in __m64/MMX).
+#include <xmmintrin.h>
 #endif
 
 #include "tier0/dbg.h"
@@ -2189,7 +2193,7 @@ FORCEINLINE vec_t InvRSquared( const Vector &v )
 	return InvRSquared(&v.x);
 }
 
-#if defined(__i386__) || defined(_M_IX86)
+#if defined(__i386__) || defined(_M_IX86) || defined(__x86_64__) || defined(_M_X64) // [SEC-OPT] also x86-64
 inline void _SSE_RSqrtInline( float a, float* out )
 {
 	__m128  xx = _mm_load_ss( &a );
@@ -2208,7 +2212,7 @@ inline void _SSE_RSqrtInline( float a, float* out )
 FORCEINLINE float VectorNormalize( Vector& vec )
 {
 #ifndef DEBUG // stop crashing my edit-and-continue!
-	#if defined(__i386__) || defined(_M_IX86)
+	#if defined(__i386__) || defined(_M_IX86) || defined(__x86_64__) || defined(_M_X64) // [SEC-OPT] also x86-64
 		#define DO_SSE_OPTIMIZATION
 	#endif
 #endif

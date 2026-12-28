@@ -3281,16 +3281,16 @@ void MathLib_Init( float gamma, float texGamma, float brightness, int overbright
 	{
 		s_bSSEEnabled = true;
 
-#ifndef PLATFORM_WINDOWS_PC64
-		// These are not yet available.
-		// Select the SSE specific routines if available
+		// [SEC-OPT] sse.cpp now builds intrinsic versions of these for MSVC x64 too, so
+		// 64-bit Windows selects the same routines as Win32/Linux/OSX (identical results
+		// across client/server platforms). pfVectorNormalize intentionally stays on the
+		// exact C routine on every platform (the SSE one uses the approximate rcpss).
 		pfVectorNormalize = _VectorNormalize;
 		pfVectorNormalizeFast = _SSE_VectorNormalizeFast;
 		pfInvRSquared = _SSE_InvRSquared;
 		pfSqrt = _SSE_Sqrt;
 		pfRSqrt = _SSE_RSqrtAccurate;
 		pfRSqrtFast = _SSE_RSqrtFast;
-#endif
 #ifdef PLATFORM_WINDOWS_PC32
 		pfFastSinCos = _SSE_SinCos;
 		pfFastCos = _SSE_cos;

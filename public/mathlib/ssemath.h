@@ -12,6 +12,9 @@
 #include "sse2neon.h"
 #else
 #include <xmmintrin.h>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <emmintrin.h> // [SEC-OPT] SSE2 (always present on x86-64) for ConvertStoreAsIntsSIMD
+#endif
 #endif
 
 #include <mathlib/vector.h>
@@ -2424,10 +2427,8 @@ FORCEINLINE void ConvertStoreAsIntsSIMD(intx4 * RESTRICT pDest, const fltx4 &vSr
 {
 #if defined( COMPILER_MSVC64 )
 
-	(*pDest)[0] = SubFloat( vSrc, 0 );
-	(*pDest)[1] = SubFloat( vSrc, 1 );
-	(*pDest)[2] = SubFloat( vSrc, 2 );
-	(*pDest)[3] = SubFloat( vSrc, 3 );
+	// [SEC-OPT] one cvttps2dq (truncation, same as the scalar float->int casts it replaces)
+	_mm_storeu_si128( reinterpret_cast<__m128i *>( &(*pDest)[0] ), _mm_cvttps_epi32( vSrc ) );
 
 #else
 	__m64 bottom = _mm_cvttps_pi32( vSrc );
