@@ -26,13 +26,65 @@
 //=============================================================================
 
 #include "jolt_internal.h"
+#include "isaverestore.h"
 
 //=============================================================================
 // Save/restore data descriptions of the public vehicle structs.
 // IVP defines these in vphysics/physics_vehicle.cpp, so they live here too.
-// NOTE: IVP saved the material index fields with MaterialIndexDataOps (by
-// surfaceprop name); here they are saved as plain integers.
+// Material index fields are saved by surfaceprop name like IVP's
+// MaterialIndexDataOps (vphysics/physics_object.cpp), so saves survive a
+// change of surfaceprop table order.
 //=============================================================================
+namespace
+{
+	class CJoltVehicleMaterialIndexOps : public CDefSaveRestoreOps
+	{
+	public:
+		void Save( const SaveRestoreFieldInfo_t &fieldInfo, ISave *pSave ) override
+		{
+			const int materialIndex = *( (const int *)fieldInfo.pField );
+			// -1 ("no brake/skid material") is kept as an empty name; IVP turned it into 0.
+			const char *pMaterialName = materialIndex < 0 ? "" : g_JoltSurfaceProps.GetPropName( materialIndex );
+			if ( !pMaterialName )
+				pMaterialName = g_JoltSurfaceProps.GetPropName( 0 );
+			if ( !pMaterialName )
+				pMaterialName = "default";
+			int len = (int)strlen( pMaterialName ) + 1;
+			pSave->WriteInt( &len );
+			pSave->WriteString( pMaterialName );
+		}
+
+		void Restore( const SaveRestoreFieldInfo_t &fieldInfo, IRestore *pRestore ) override
+		{
+			char nameBuf[1024];
+			nameBuf[0] = 0;
+			const int nameLen = pRestore->ReadInt();
+			pRestore->ReadString( nameBuf, sizeof( nameBuf ), nameLen );
+			int *pMaterialIndex = (int *)fieldInfo.pField;
+			if ( !nameBuf[0] )
+			{
+				*pMaterialIndex = -1;
+				return;
+			}
+			*pMaterialIndex = g_JoltSurfaceProps.GetSurfaceIndex( nameBuf );
+			if ( *pMaterialIndex < 0 )
+				*pMaterialIndex = 0;
+		}
+
+		bool IsEmpty( const SaveRestoreFieldInfo_t &fieldInfo ) override
+		{
+			return *( (const int *)fieldInfo.pField ) == 0;
+		}
+
+		void MakeEmpty( const SaveRestoreFieldInfo_t &fieldInfo ) override
+		{
+			*( (int *)fieldInfo.pField ) = 0;
+		}
+	};
+
+	CJoltVehicleMaterialIndexOps s_VehicleMaterialIndexOps;
+}
+
 BEGIN_SIMPLE_DATADESC( vehicle_operatingparams_t )
 	DEFINE_FIELD( speed,				FIELD_FLOAT ),
 	DEFINE_FIELD( engineRPM,			FIELD_FLOAT ),
@@ -40,7 +92,7 @@ BEGIN_SIMPLE_DATADESC( vehicle_operatingparams_t )
 	DEFINE_FIELD( boostDelay,			FIELD_FLOAT ),
 	DEFINE_FIELD( boostTimeLeft,		FIELD_INTEGER ),
 	DEFINE_FIELD( skidSpeed,			FIELD_FLOAT ),
-	DEFINE_FIELD( skidMaterial,			FIELD_INTEGER ),
+	DEFINE_CUSTOM_FIELD( skidMaterial,	&s_VehicleMaterialIndexOps ),
 	DEFINE_FIELD( steeringAngle,		FIELD_FLOAT ),
 	DEFINE_FIELD( wheelsInContact,		FIELD_INTEGER ),
 	DEFINE_FIELD( wheelsNotInContact,	FIELD_INTEGER ),
@@ -65,9 +117,9 @@ BEGIN_SIMPLE_DATADESC( vehicle_wheelparams_t )
 	DEFINE_FIELD( damping,					FIELD_FLOAT ),
 	DEFINE_FIELD( rotdamping,				FIELD_FLOAT ),
 	DEFINE_FIELD( frictionScale,			FIELD_FLOAT ),
-	DEFINE_FIELD( materialIndex,			FIELD_INTEGER ),
-	DEFINE_FIELD( brakeMaterialIndex,		FIELD_INTEGER ),
-	DEFINE_FIELD( skidMaterialIndex,		FIELD_INTEGER ),
+	DEFINE_CUSTOM_FIELD( materialIndex,		&s_VehicleMaterialIndexOps ),
+	DEFINE_CUSTOM_FIELD( brakeMaterialIndex,	&s_VehicleMaterialIndexOps ),
+	DEFINE_CUSTOM_FIELD( skidMaterialIndex,	&s_VehicleMaterialIndexOps ),
 	DEFINE_FIELD( springAdditionalLength,	FIELD_FLOAT ),
 END_DATADESC()
 
@@ -638,6 +690,9 @@ bool CJoltVehicleController::Init()
 
 			JPH::WheelSettingsWV *pWheel = new JPH::WheelSettingsWV;
 			pWheel->mPosition = SourceToJoltPosition( position ) + JPH::Vec3( 0, 0, compressionRoom );
+			// IVP applied the spring force at the wheel hardpoint, not at the
+			// raised ray start: use the resting wheel centre (lower roll moment).
+			pWheel->mEnableSuspensionForcePoint = true;
 			pWheel->mSuspensionForcePoint = SourceToJoltPosition( position );
 			pWheel->mSuspensionDirection = JPH::Vec3( 0, 0, -1 );
 			pWheel->mSteeringAxis = JPH::Vec3( 0, 0, 1 );

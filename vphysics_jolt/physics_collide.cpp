@@ -5,8 +5,8 @@
 // Reference: ../vphysics/physics_collide.cpp (IVP).
 //
 // Model representation
-//   * CPhysConvex: one Jolt ConvexHullShape (TriangleShape for flat
-//     triangles) in object space, meters, plus the IVP-style topology
+//   * CPhysConvex: one Jolt ConvexHullShape (a thin slab for flat
+//     polygons and triangles) in object space, meters, plus the IVP-style topology
 //     (m_verts in inches, m_triangles CCW from outside, per triangle 7 bit
 //     materials) used by ICollisionQuery, CreateDebugMesh, volume/area and
 //     CollideWrite.
@@ -118,8 +118,10 @@ namespace
 
 		if ( maxPlaneDist < 1e-4f )
 		{
-			// Count distinct points: three -> exact two sided triangle like IVP's
-			// convert_triangle_to_compact_ledge.
+			// Count distinct points: three -> two sided triangle like IVP's
+			// convert_triangle_to_compact_ledge. A Jolt TriangleShape is one sided
+			// under simulation, so the collision shape is the same thin slab as the
+			// >3 coplanar case; only the reported topology stays the IVP triangle.
 			int distinct = 0;
 			for ( int i = 0; i < n && distinct <= 3; ++i )
 			{
@@ -129,19 +131,7 @@ namespace
 				if ( !dup )
 					++distinct;
 			}
-			if ( distinct == 3 )
-			{
-				JPH::Ref<JPH::TriangleShape> pTri = new JPH::TriangleShape( pts[tri[0]], pts[tri[1]], pts[tri[2]], 0.0f );
-				if ( pOutVerts && pOutTris )
-				{
-					pOutVerts->SetCount( 3 );
-					for ( int k = 0; k < 3; ++k )
-						( *pOutVerts )[k] = ToSource( pts[tri[k]] );
-					static const unsigned short twoSided[6] = { 0, 1, 2, 0, 2, 1 };
-					pOutTris->CopyArray( twoSided, 6 );
-				}
-				return pTri.GetPtr();
-			}
+			const bool bTriangle = ( distinct == 3 );
 
 			// Thin slab behind the polygon.
 			CUtlVector<JPH::Vec3> slab;
@@ -157,7 +147,20 @@ namespace
 				return nullptr;
 			const JPH::ConvexHullShape *pHull = static_cast<const JPH::ConvexHullShape *>( result.Get().GetPtr() );
 			if ( pOutVerts && pOutTris )
-				ExtractHullTopology( pHull, *pOutVerts, *pOutTris );
+			{
+				if ( bTriangle )
+				{
+					pOutVerts->SetCount( 3 );
+					for ( int k = 0; k < 3; ++k )
+						( *pOutVerts )[k] = ToSource( pts[tri[k]] );
+					static const unsigned short twoSided[6] = { 0, 1, 2, 0, 2, 1 };
+					pOutTris->CopyArray( twoSided, 6 );
+				}
+				else
+				{
+					ExtractHullTopology( pHull, *pOutVerts, *pOutTris );
+				}
+			}
 			return pHull;
 		}
 
@@ -373,7 +376,7 @@ static bool BuildSoupMeshShape( CPhysCollide *pCollide )
 	JPH::VertexList vertices;
 	JPH::IndexedTriangleList triangles;
 	vertices.reserve( pCollide->m_convexes.Count() * 3 );
-	triangles.reserve( pCollide->m_convexes.Count() );
+	triangles.reserve( pCollide->m_convexes.Count() * 2 );
 	for ( int i = 0; i < pCollide->m_convexes.Count(); ++i )
 	{
 		const CPhysConvex *pConvex = pCollide->m_convexes[i];
@@ -383,7 +386,10 @@ static bool BuildSoupMeshShape( CPhysCollide *pCollide )
 		for ( int k = 0; k < 3; ++k )
 			vertices.push_back( SourceToJoltFloat3( pConvex->m_verts[pConvex->m_triangles[k]] ) );
 		const int material = pConvex->m_triangleMaterials.Count() ? pConvex->m_triangleMaterials[0] : 0;
+		// IVP polysoup triangles are two-sided: emit both windings so contacts
+		// and traces work from either side regardless of the source winding.
 		triangles.push_back( JPH::IndexedTriangle( base, base + 1, base + 2, 0, (JPH::uint32)material ) );
+		triangles.push_back( JPH::IndexedTriangle( base, base + 2, base + 1, 0, (JPH::uint32)material ) );
 	}
 	if ( triangles.empty() )
 		return false;
@@ -421,7 +427,9 @@ bool JoltBuildCollideShape( CPhysCollide *pCollide )
 	if ( !valid )
 		return false;
 
-	if ( pCollide->m_convexes.Count() == 1 )
+	// One valid hull (even among several convexes whose other hulls failed):
+	// use it directly, a 1-child StaticCompoundShape is rejected by Jolt.
+	if ( valid == 1 )
 	{
 		pCollide->m_pBaseShape = pCollide->m_convexes[lastValid]->m_pShape.GetPtr();
 	}
@@ -511,6 +519,61 @@ float CPhysConvex::GetSurfaceArea() const
 		area += 0.5 * CrossProduct( b - a, c - a ).Length();
 	}
 	return (float)area;
+}
+
+bool JoltFallbackToBoundingBox( CPhysCollide *pCollide, int index )
+{
+	if ( !pCollide || pCollide->IsVirtualMesh() )
+		return false;
+
+	Vector mins( FLT_MAX, FLT_MAX, FLT_MAX ), maxs( -FLT_MAX, -FLT_MAX, -FLT_MAX );
+	unsigned int gameData = 0;
+	bool bAny = false;
+	for ( int i = 0; i < pCollide->m_convexes.Count(); ++i )
+	{
+		const CPhysConvex *pConvex = pCollide->m_convexes[i];
+		for ( int k = 0; k < pConvex->m_verts.Count(); ++k )
+		{
+			if ( !bAny )
+				gameData = pConvex->m_gameData;
+			AddPointToBounds( pConvex->m_verts[k], mins, maxs );
+			bAny = true;
+		}
+	}
+	if ( !bAny )
+		return false;
+
+	// keep the box a valid hull on flat/degenerate input (0.5 in minimum)
+	for ( int axis = 0; axis < 3; ++axis )
+	{
+		if ( maxs[axis] - mins[axis] < 0.5f )
+		{
+			const float c = 0.5f * ( mins[axis] + maxs[axis] );
+			mins[axis] = c - 0.25f;
+			maxs[axis] = c + 0.25f;
+		}
+	}
+
+	CPhysConvex *pBox = g_JoltCollision.BBoxToConvex( mins, maxs );
+	if ( !pBox || !pBox->m_pShape )
+	{
+		delete pBox;
+		return false;
+	}
+	pBox->m_gameData = gameData;
+	SetShapeUserData( pBox->m_pShape.GetPtr(), gameData );
+	pBox->m_bOwnedByCollide = true;
+
+	for ( int i = 0; i < pCollide->m_convexes.Count(); ++i )
+		delete pCollide->m_convexes[i];
+	pCollide->m_convexes.RemoveAll();
+	pCollide->m_convexes.AddToTail( pBox );
+	pCollide->m_pBaseShape = nullptr;
+	pCollide->m_pShape = nullptr;
+
+	DevWarning( "vphysics_jolt: collision model (index %d) has no valid hull, using its bounding box (%.1f %.1f %.1f) - (%.1f %.1f %.1f)\n",
+		index, mins.x, mins.y, mins.z, maxs.x, maxs.y, maxs.z );
+	return JoltBuildCollideShape( pCollide );
 }
 
 //=============================================================================

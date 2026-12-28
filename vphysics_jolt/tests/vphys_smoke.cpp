@@ -26,6 +26,7 @@
 #include "gametrace.h"
 #include "vphysics_interface.h"
 #include "vphysics/constraints.h"
+#include "vphysics/virtualmesh.h"
 
 //------------------------------------------------------------------------
 // globals
@@ -481,6 +482,136 @@ static int Test_Teardown()
 }
 
 //------------------------------------------------------------------------
+// 10. displacement-style floors: CLOCKWISE triangles (seen from above, the
+//     way CDispCollTri stores them: normal = (v2-v0) x (v1-v0)), built as a
+//     polysoup and as a virtual mesh. A dropped box must rest on top.
+//------------------------------------------------------------------------
+static const int	kDispCells = 4;			// cells per side
+static const float	kDispHalf = 512.0f;		// floor spans [-512, 512]^2 at z = 0
+static Vector		g_dispVerts[( kDispCells + 1 ) * ( kDispCells + 1 )];
+static unsigned short g_dispIndices[kDispCells * kDispCells * 6];
+static int			g_dispTriCount = 0;
+
+static void BuildDispGrid()
+{
+	const float step = 2.0f * kDispHalf / kDispCells;
+	for ( int y = 0; y <= kDispCells; y++ )
+		for ( int x = 0; x <= kDispCells; x++ )
+			g_dispVerts[y * ( kDispCells + 1 ) + x].Init( -kDispHalf + x * step, -kDispHalf + y * step, 0.0f );
+	int n = 0;
+	for ( int y = 0; y < kDispCells; y++ )
+	{
+		for ( int x = 0; x < kDispCells; x++ )
+		{
+			const unsigned short v00 = (unsigned short)( y * ( kDispCells + 1 ) + x ), v10 = v00 + 1;
+			const unsigned short v01 = (unsigned short)( v00 + kDispCells + 1 ), v11 = v01 + 1;
+			// clockwise from +z: (0,0)->(0,1)->(1,1) and (0,0)->(1,1)->(1,0)
+			g_dispIndices[n++] = v00; g_dispIndices[n++] = v01; g_dispIndices[n++] = v11;
+			g_dispIndices[n++] = v00; g_dispIndices[n++] = v11; g_dispIndices[n++] = v10;
+		}
+	}
+	g_dispTriCount = n / 3;
+}
+
+class CDispMeshEvents : public IVirtualMeshEvent
+{
+public:
+	virtual void GetVirtualMesh( void *, virtualmeshlist_t *pList )
+	{
+		pList->pVerts = g_dispVerts;
+		pList->vertexCount = ARRAYSIZE( g_dispVerts );
+		pList->triangleCount = g_dispTriCount;
+		pList->indexCount = g_dispTriCount * 3;
+		pList->surfacePropsIndex = g_matDefault;
+		pList->pHull = NULL;
+		memcpy( pList->indices, g_dispIndices, sizeof( unsigned short ) * g_dispTriCount * 3 );
+	}
+	virtual void GetWorldspaceBounds( void *, Vector *pMins, Vector *pMaxs )
+	{
+		pMins->Init( -kDispHalf, -kDispHalf, -1.0f );
+		pMaxs->Init( kDispHalf, kDispHalf, 1.0f );
+	}
+	virtual void GetTrianglesInSphere( void *, const Vector &, float, virtualmeshtrianglelist_t *pList )
+	{
+		pList->triangleCount = g_dispTriCount;
+		for ( int i = 0; i < g_dispTriCount; i++ )
+			pList->triangleIndices[i] = (unsigned short)i;
+	}
+};
+static CDispMeshEvents g_dispEvents;
+
+// Drops an 8-inch-half cube on a static floor collide; reports where it ends.
+// bRayTest: also trace a ray down onto it (skipped for virtual meshes: stock
+// IVP crashes in IPhysicsCollision::TraceBox against a virtual mesh; the
+// engine never traces those, it uses the CM displacement trees instead).
+static void DropBoxOn( const char *name, CPhysCollide *floorC, bool bRayTest )
+{
+	IPhysicsEnvironment *env = MakeEnv();
+	CPhysCollide *cube = MakeCubeCollide( 8 );
+	if ( !env || !floorC || !cube ) { Report( name, false, "setup failed env=%p floor=%p cube=%p", env, floorC, cube ); return; }
+
+	IPhysicsObject *floor = MakeFloor( env, floorC );
+	// over the middle of a cell, away from the shared diagonal
+	IPhysicsObject *box = MakeBox( env, cube, Vector( 100, 220, 100 ), 10.0f );
+	if ( !floor || !box ) { Report( name, false, "object creation failed floor=%p box=%p", floor, box ); return; }
+	Step( env, StepsFor( 3.0f ) );
+
+	Vector pos, vel; QAngle ang;
+	box->GetPosition( &pos, &ang );
+	box->GetVelocity( &vel, NULL );
+	const float bottom = pos.z - 8.0f;
+	bool ok = VecFinite( pos ) && fabsf( bottom ) < 1.5f && ( box->IsAsleep() || vel.Length() < 1.0f );
+	Report( name, ok, "center z=%.3f bottom=%.3f (expect ~0, fell through if < 0) speed=%.4f asleep=%d",
+		pos.z, bottom, vel.Length(), box->IsAsleep() ? 1 : 0 );
+
+	// a ray straight down must also stop on the floor (two sided / correct winding)
+	if ( bRayTest )
+	{
+	trace_t tr;
+	memset( &tr, 0, sizeof( tr ) );
+	g_pColl->TraceBox( Vector( 100, 220, 100 ), Vector( 100, 220, -100 ), vec3_origin, vec3_origin, floorC, vec3_origin, vec3_angle, &tr );
+	char rayName[64];
+	_snprintf( rayName, sizeof( rayName ) - 1, "%s_ray", name ); rayName[sizeof( rayName ) - 1] = 0;
+	Report( rayName, fabsf( tr.fraction - 0.5f ) < 0.01f && tr.plane.normal.z > 0.99f, "frac=%.4f end z=%.3f n.z=%.3f", tr.fraction, tr.endpos.z, tr.plane.normal.z );
+	}
+
+	env->DestroyObject( box );
+	env->DestroyObject( floor );
+	g_pPhys->DestroyEnvironment( env );
+	g_pColl->DestroyCollide( cube );
+}
+
+static int Test_DispSoupFloor()
+{
+	BuildDispGrid();
+	CPhysPolysoup *soup = g_pColl->PolysoupCreate();
+	if ( !soup ) { Report( "10.cw_soup_floor", false, "PolysoupCreate returned NULL" ); return 0; }
+	for ( int t = 0; t < g_dispTriCount; t++ )
+		g_pColl->PolysoupAddTriangle( soup, g_dispVerts[g_dispIndices[t * 3 + 0]], g_dispVerts[g_dispIndices[t * 3 + 1]], g_dispVerts[g_dispIndices[t * 3 + 2]], 0 );
+	CPhysCollide *floorC = g_pColl->ConvertPolysoupToCollide( soup, false );
+	g_pColl->PolysoupDestroy( soup );
+	DropBoxOn( "10.cw_soup_floor", floorC, true );
+	if ( floorC )
+		g_pColl->DestroyCollide( floorC );
+	return 1;
+}
+
+static int Test_DispVirtualMeshFloor()
+{
+	BuildDispGrid();
+	if ( !g_pColl->SupportsVirtualMesh() ) { Report( "11.cw_vmesh_floor", false, "SupportsVirtualMesh() == false" ); return 0; }
+	virtualmeshparams_t params;
+	params.pMeshEventHandler = &g_dispEvents;
+	params.userData = NULL;
+	params.buildOuterHull = false;
+	CPhysCollide *floorC = g_pColl->CreateVirtualMesh( params );
+	DropBoxOn( "11.cw_vmesh_floor", floorC, false );
+	if ( floorC )
+		g_pColl->DestroyCollide( floorC );
+	return 1;
+}
+
+//------------------------------------------------------------------------
 // SEH guard (no C++ objects in this frame)
 //------------------------------------------------------------------------
 typedef int ( *TestFn )();
@@ -584,6 +715,8 @@ int main( int argc, char **argv )
 	RunGuarded( "6.collision_events", Test_Events );
 	RunGuarded( "7.stress_200", Test_Stress );
 	RunGuarded( "8.teardown", Test_Teardown );
+	RunGuarded( "10.cw_soup_floor", Test_DispSoupFloor );
+	RunGuarded( "11.cw_vmesh_floor", Test_DispVirtualMeshFloor );
 	RunGuarded( "9.shutdown", DoShutdown );
 
 	printf( "SUMMARY: pass=%d fail=%d crash=%d\n", g_nPass, g_nFail, g_nCrash );

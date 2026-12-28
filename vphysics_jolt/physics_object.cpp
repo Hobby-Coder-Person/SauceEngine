@@ -843,8 +843,13 @@ void CJoltObject::SetPosition( const Vector &worldPosition, const QAngle &angles
 	JPH::BodyInterface &bi = m_pEnv->GetBodyInterface();
 	// IVP beam_object_to_new_position does not wake the object.
 	bi.SetPositionAndRotation( m_bodyID, SourceToJoltRPosition( worldPosition ), SourceToJoltRotation( angles ), JPH::EActivation::DontActivate );
-	if ( isTeleport && m_bCollisionsEnabled )
-		bi.InvalidateContactCache( m_bodyID );
+	if ( isTeleport )
+	{
+		// Teleports must not show up as implicit velocity.
+		StorePreviousTransform();
+		if ( m_bCollisionsEnabled )
+			bi.InvalidateContactCache( m_bodyID );
+	}
 }
 
 void CJoltObject::SetPositionMatrix( const matrix3x4_t &matrix, bool isTeleport )
@@ -863,8 +868,13 @@ void CJoltObject::SetPositionMatrix( const matrix3x4_t &matrix, bool isTeleport 
 
 	JPH::BodyInterface &bi = m_pEnv->GetBodyInterface();
 	bi.SetPositionAndRotation( m_bodyID, SourceToJoltRPosition( SourceMatrixOrigin( matrix ) ), SourceMatrixToJoltQuat( matrix ), JPH::EActivation::DontActivate );
-	if ( isTeleport && m_bCollisionsEnabled )
-		bi.InvalidateContactCache( m_bodyID );
+	if ( isTeleport )
+	{
+		// Teleports must not show up as implicit velocity.
+		StorePreviousTransform();
+		if ( m_bCollisionsEnabled )
+			bi.InvalidateContactCache( m_bodyID );
+	}
 }
 
 void CJoltObject::GetPosition( Vector *worldPosition, QAngle *angles ) const
@@ -1014,7 +1024,8 @@ void CJoltObject::GetImplicitVelocity( Vector *velocity, AngularImpulse *angular
 	const float dt = m_pEnv ? m_pEnv->GetTimestep() : kJoltDefaultTimestep;
 	const float invDt = ( dt > 0.0f ) ? 1.0f / dt : 0.0f;
 
-	if ( !m_pBody )
+	// Sleeping / static bodies are not refreshed by PreStep: they did not move.
+	if ( !m_pBody || m_pBody->IsStatic() || !m_pBody->IsActive() )
 	{
 		if ( velocity )
 			velocity->Init();

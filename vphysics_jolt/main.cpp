@@ -236,13 +236,22 @@ CPhysicsJolt::CPhysicsJolt()
 //-----------------------------------------------------------------------------
 bool CPhysicsJolt::Connect( CreateInterfaceFn factory )
 {
+	// CTier1AppSystem::Connect -> ConnectTier1Libraries (sets g_pCVar).
 	if ( !BaseClass::Connect( factory ) )
 		return false;
+
+	// Register this module's ConVars (jolt_*) now: the engine does not
+	// necessarily call IPhysics::Init on vphysics. ConVar_Register is
+	// idempotent, so the base Init() registering again is harmless.
+	ConVar_Register( 0 );
 	return true;
 }
 
 void CPhysicsJolt::Disconnect()
 {
+	// Before DisconnectTier1Libraries clears g_pCVar. Idempotent with the
+	// base Shutdown()'s ConVar_Unregister.
+	ConVar_Unregister();
 	BaseClass::Disconnect();
 }
 

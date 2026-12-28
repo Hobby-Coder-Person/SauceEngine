@@ -23,7 +23,9 @@
 
 namespace
 {
-	constexpr int kJoltSaveVersion = 1;
+	// v2: pointer-size independent layout (pointers as uint64, object block
+	//     without in-memory pointers), raw (un-hinged) inertia.
+	constexpr int kJoltSaveVersion = 2;
 
 	//-------------------------------------------------------------------------
 	// old -> new pointer association (PreRestore .. PostRestore)
@@ -62,17 +64,20 @@ namespace
 		pRestore->ReadData( (char *)&value, (int)sizeof( T ), (int)sizeof( T ) );
 	}
 
+	// Old pointers are only used as association keys: always stored as 64 bit
+	// so 32- and 64-bit builds share the format.
 	void WritePtr( ISave *pSave, const void *ptr )
 	{
-		pSave->WriteData( (const char *)&ptr, (int)sizeof( void * ) );
+		const uint64_t value = (uint64_t)(uintptr_t)ptr;
+		pSave->WriteData( (const char *)&value, (int)sizeof( value ) );
 	}
 
 	template <class T>
 	T *ReadPtr( IRestore *pRestore )
 	{
-		void *ptr = nullptr;
-		pRestore->ReadData( (char *)&ptr, (int)sizeof( void * ), (int)sizeof( void * ) );
-		return (T *)ptr;
+		uint64_t value = 0;
+		pRestore->ReadData( (char *)&value, (int)sizeof( value ), (int)sizeof( value ) );
+		return (T *)(uintptr_t)value;
 	}
 
 	void WritePosition( ISave *pSave, const Vector &v )
@@ -151,7 +156,8 @@ namespace
 		OBJF_MASSCENTER				= 1 << 10,
 	};
 
-	struct JoltSavedObject_t
+	// On-disk part: fixed-size types only (int/float/Vector), no pointers.
+	struct JoltSavedObjectDisk_t
 	{
 		int				version;
 		int				flags;
@@ -174,8 +180,11 @@ namespace
 		QAngle			angles;
 		Vector			velocity;
 		AngularImpulse	angVelocity;		// local space, deg/s (Get/SetVelocity convention)
+	};
 
-		// in-memory only (serialize / transfer); not meaningful on disk
+	// In-memory template (SerializeObjectToBuffer / TransferObject): adds pointers.
+	struct JoltSavedObject_t : JoltSavedObjectDisk_t
+	{
 		const CPhysCollide		*pCollide;
 		const char				*pName;
 		CJoltShadowController	*pShadow;
@@ -496,6 +505,9 @@ bool SaveJoltObject( const physsaveparams_t &params, CJoltObject *pObject )
 
 	JoltSavedObject_t t;
 	FillObjectTemplate( pObject, t, pObject->m_flDragCoefficient, pObject->m_flAngDragCoefficient, pObject->m_bAsleepSinceCreation );
+	// raw inertia: GetInertia() is the hinge-adjusted effective value and the
+	// restore applies BecomeHinged() again
+	t.inertia = pObject->m_inertia;
 
 	if ( !params.pSave )
 	{
@@ -507,7 +519,7 @@ bool SaveJoltObject( const physsaveparams_t &params, CJoltObject *pObject )
 	}
 
 	ISave *pSave = params.pSave;
-	WriteRaw( pSave, t );
+	WriteRaw( pSave, static_cast<const JoltSavedObjectDisk_t &>( t ) );
 	WritePosition( pSave, t.origin );
 	WriteMaterial( pSave, t.materialIndex );
 
@@ -541,7 +553,7 @@ bool RestoreJoltObject( const physrestoreparams_t &params, CJoltObject **ppObjec
 	else
 	{
 		IRestore *pRestore = params.pRestore;
-		ReadRaw( pRestore, t );
+		ReadRaw( pRestore, static_cast<JoltSavedObjectDisk_t &>( t ) );
 		ReadPosition( pRestore, t.origin );
 		t.materialIndex = ReadMaterial( pRestore );
 		t.pCollide = params.pCollisionModel;
@@ -1182,7 +1194,7 @@ bool CJoltEnvironment::Save( const physsaveparams_t &params )
 		return false;
 	}
 
-	params.pSave->WriteData( (const char *)&params.pObject, (int)sizeof( void * ) );
+	WritePtr( params.pSave, params.pObject );
 
 	switch ( type )
 	{
@@ -1227,8 +1239,7 @@ bool CJoltEnvironment::Restore( const physrestoreparams_t &inParams )
 	physrestoreparams_t params = inParams;
 	params.pEnvironment = this;
 
-	void *pOldObject = nullptr;
-	params.pRestore->ReadData( (char *)&pOldObject, (int)sizeof( void * ), (int)sizeof( void * ) );
+	void *pOldObject = ReadPtr<void>( params.pRestore );
 
 	bool ok = false;
 	void *pNew = nullptr;

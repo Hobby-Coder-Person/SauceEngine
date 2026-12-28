@@ -53,7 +53,11 @@ bool CPhysCollideVirtualMesh::BuildShape()
 		const int i0 = pList->indices[t * 3 + 0], i1 = pList->indices[t * 3 + 1], i2 = pList->indices[t * 3 + 2];
 		if ( i0 >= pList->vertexCount || i1 >= pList->vertexCount || i2 >= pList->vertexCount )
 			continue;
-		triangles.push_back( JPH::IndexedTriangle( (JPH::uint32)i0, (JPH::uint32)i1, (JPH::uint32)i2, 0, userData ) );
+		// Source displacement triangles are clockwise seen from the walkable
+		// side: CDispCollTri::CalcPlane (dispcoll_common.cpp) takes the normal as
+		// (v2-v0) x (v1-v0). Jolt's front face is (v1-v0) x (v2-v0) and
+		// SourceToJoltFloat3 keeps handedness, so swap i1/i2 to point up.
+		triangles.push_back( JPH::IndexedTriangle( (JPH::uint32)i0, (JPH::uint32)i2, (JPH::uint32)i1, 0, userData ) );
 
 		const Vector &a = pList->pVerts[i0], &b = pList->pVerts[i1], &c = pList->pVerts[i2];
 		const float area = 0.5f * CrossProduct( b - a, c - a ).Length();

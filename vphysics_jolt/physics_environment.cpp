@@ -24,6 +24,52 @@ void			JoltEnv_UnregisterConstraintParams( CJoltConstraint *pConstraint );
 namespace
 {
 	//-------------------------------------------------------------------------
+	// ShouldCollide result cache.
+	//
+	// Contract: IPhysicsCollisionSolver::ShouldCollide must be a pure function
+	// of game state, and game state cannot change while PhysicsSystem::Update
+	// runs (no other game code runs on any thread then). So a result is valid
+	// for the rest of the Update it was computed in. Jolt calls
+	// OnContactValidate once per new manifold (several per body pair per step
+	// for compound / mesh shapes), and every step for pairs whose bounds
+	// overlap but which are not in the contact cache, so the cache removes the
+	// repeated game calls and most of the contention on m_SolverMutex.
+	//
+	// The cache is cleared right before every Update. It is deliberately NOT
+	// kept across steps: game code (PreStep motion controllers, PostStep
+	// collision callbacks, the game between frames) can change collision rules,
+	// and it signals that through IPhysicsObject::RecheckCollisionFilter /
+	// EnableCollisions / SetCallbackFlags, which live in physics_object.cpp and
+	// only invalidate Jolt's contact cache - the environment is not told. A
+	// cross-step cache would need those to call an environment hook (header
+	// change), and stale "don't collide" answers would be very visible bugs.
+	// Main-thread queries (RecheckContactPoints, DebugCheckContacts) bypass it.
+	//-------------------------------------------------------------------------
+	struct ShouldCollideEntry
+	{
+		const CJoltEnvironment	*pEnv;
+		const CJoltObject		*p0;
+		const CJoltObject		*p1;
+		bool					result;
+	};
+	std::mutex										g_ShouldCollideCacheMutex;
+	std::unordered_map<JPH::uint64, ShouldCollideEntry>	g_ShouldCollideCache;
+
+	void ClearShouldCollideCache( const CJoltEnvironment *pEnv )
+	{
+		std::lock_guard<std::mutex> lock( g_ShouldCollideCacheMutex );
+		if ( g_ShouldCollideCache.empty() )
+			return;
+		for ( auto it = g_ShouldCollideCache.begin(); it != g_ShouldCollideCache.end(); )
+		{
+			if ( it->second.pEnv == pEnv )
+				it = g_ShouldCollideCache.erase( it );
+			else
+				++it;
+		}
+	}
+
+	//-------------------------------------------------------------------------
 	// Debug overlay used when the engine did not provide one (IVP did the same).
 	//-------------------------------------------------------------------------
 	class CJoltNullDebugOverlay final : public IVPhysicsDebugOverlay
@@ -109,7 +155,11 @@ CJoltEnvironment::CJoltEnvironment()
 	// was 1/4 inch, players and NPC shadows push things around constantly.
 	JPH::PhysicsSettings settings;
 	settings.mSpeculativeContactDistance	= 0.02f;	// ~0.8 in
-	settings.mPenetrationSlop				= 0.005f;	// ~0.2 in (IVP tolerance 0.25 in)
+	// Allowed resting penetration. Jolt's default (2 cm) and 5 mm both made
+	// props visibly sink into floors; IVP rested slightly *above* surfaces.
+	// 1 mm (~0.04 in) is invisible; the speculative contact distance above
+	// keeps stacks stable (bodies start resolving before they touch).
+	settings.mPenetrationSlop				= 0.001f;
 	settings.mMaxPenetrationDistance		= 0.2f;
 	settings.mLinearCastThreshold			= 0.75f;
 	settings.mLinearCastMaxPenetration		= 0.25f;
@@ -184,6 +234,7 @@ CJoltEnvironment::~CJoltEnvironment()
 	m_activeObjects.Purge();
 	m_disabledPairs.clear();
 
+	ClearShouldCollideCache( this );
 	m_contactListener.Clear();
 	m_activationListener.DispatchEvents();	// drains (all bodies are gone -> no callbacks)
 
@@ -780,10 +831,35 @@ bool CJoltEnvironment::ShouldCollide( CJoltObject *pObject0, CJoltObject *pObjec
 {
 	if ( !m_pCollisionSolver )
 		return true;
-	std::lock_guard<std::mutex> lock( m_SolverMutex );
-	if ( !m_pCollisionSolver )
-		return true;
-	return m_pCollisionSolver->ShouldCollide( pObject0, pObject1, pObject0->GetGameData(), pObject1->GetGameData() ) != 0;
+
+	// Outside PhysicsSystem::Update (RecheckContactPoints etc.) always ask the
+	// game: rules may just have changed. See the cache contract above.
+	const bool bCache = m_bInJoltUpdate;
+	const JPH::uint64 key = PairKey( pObject0, pObject1 ) ^ ( (JPH::uint64)(uintptr_t)this * 0xC2B2AE3D27D4EB4Full );
+	const CJoltObject *pLo = ( (uintptr_t)pObject0 < (uintptr_t)pObject1 ) ? pObject0 : pObject1;
+	const CJoltObject *pHi = ( pLo == pObject0 ) ? pObject1 : pObject0;
+	if ( bCache )
+	{
+		std::lock_guard<std::mutex> lock( g_ShouldCollideCacheMutex );
+		auto it = g_ShouldCollideCache.find( key );
+		if ( it != g_ShouldCollideCache.end() && it->second.pEnv == this && it->second.p0 == pLo && it->second.p1 == pHi )
+			return it->second.result;
+	}
+
+	bool result;
+	{
+		std::lock_guard<std::mutex> lock( m_SolverMutex );
+		if ( !m_pCollisionSolver )
+			return true;
+		result = m_pCollisionSolver->ShouldCollide( pObject0, pObject1, pObject0->GetGameData(), pObject1->GetGameData() ) != 0;
+	}
+
+	if ( bCache )
+	{
+		std::lock_guard<std::mutex> lock( g_ShouldCollideCacheMutex );
+		g_ShouldCollideCache[ key ] = ShouldCollideEntry{ this, pLo, pHi, result };
+	}
+	return result;
 }
 
 void CJoltEnvironment::DisableCollisionPair( const CJoltObject *pObject0, const CJoltObject *pObject1 )
@@ -908,6 +984,7 @@ void CJoltEnvironment::Simulate( float deltaTime )
 
 		PreStep( step );
 
+		ClearShouldCollideCache( this );	// game state may have changed in PreStep / last PostStep
 		m_bInJoltUpdate = true;
 		const JPH::EPhysicsUpdateError error = m_physicsSystem.Update( step, m_nCollisionSteps, m_pTempAllocator, pJobSystem );
 		m_bInJoltUpdate = false;
@@ -930,10 +1007,13 @@ void CJoltEnvironment::Simulate( float deltaTime )
 	if ( steps >= maxSteps )
 		m_flAccumulator = 0.0f;	// spiral of death guard
 
+	// Leave the simulation state BEFORE PostSimulationFrame: the game deletes
+	// broken props from it (UpdateRemoveObjects asserts !PhysIsInCallback).
+	// IVP raised it from EventPSI outside m_inSimulation as well.
+	m_bInSimulation = false;
+
 	if ( m_pCollisionEvents )
 		m_pCollisionEvents->PostSimulationFrame();
-
-	m_bInSimulation = false;
 
 	// If the queue is disabled it's only used during simulation: flush now.
 	if ( !m_bQueueDeleteObject )
@@ -1095,7 +1175,11 @@ void CJoltEnvironment::SetSimulationTimestep( float timestep )
 
 float CJoltEnvironment::GetSimulationTime() const
 {
-	return m_flSimTime;
+	// Continuous clock (simulated steps + the not yet simulated remainder),
+	// like IVP's get_current_time(). Client PhysGetSyncCreateTime compares
+	// GetSimulationTime() + frametime against GetNextFrameTime() (the next
+	// step boundary), which only works if this is not step-quantized.
+	return m_flSimTime + m_flAccumulator;
 }
 
 void CJoltEnvironment::ResetSimulationClock()
@@ -1106,6 +1190,8 @@ void CJoltEnvironment::ResetSimulationClock()
 
 float CJoltEnvironment::GetNextFrameTime( void ) const
 {
+	// time at which the next fixed step completes (IVP get_next_PSI_time);
+	// always > GetSimulationTime() because the accumulator stays < one step
 	return m_flSimTime + m_flTimestep;
 }
 

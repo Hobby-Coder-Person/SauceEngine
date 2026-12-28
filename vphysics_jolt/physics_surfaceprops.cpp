@@ -15,6 +15,12 @@ namespace
 {
 	const int kMaxKeyValue = 1024;
 
+	// Index of "default", cached at parse time (main thread) so lookups made
+	// from Jolt worker threads (contact listener -> GetCombinedFriction ->
+	// GetPhysicsProperties) never touch the symbol table. 0 until parsed,
+	// which is IVP's documented fallback ("Zero is always the default").
+	int s_defaultSurfaceIndex = 0;
+
 	// vphysics/vcollide_parse.cpp ParseKeyvalue (local copy; that one is not
 	// part of the vphysics_jolt shared contract).
 	const char *SurfParseKeyvalue( const char *pBuffer, char ( &key )[kMaxKeyValue], char ( &value )[kMaxKeyValue] )
@@ -141,7 +147,8 @@ void CJoltSurfaceProps::GetPhysicsProperties( int materialIndex, float *density,
 	const Surface_t *pSurface = GetInternalSurface( materialIndex );
 	if ( !pSurface )
 	{
-		pSurface = GetInternalSurface( GetSurfaceIndex( "default" ) );
+		// Thread safe: no symbol-table lookup here (see s_defaultSurfaceIndex).
+		pSurface = GetInternalSurface( s_defaultSurfaceIndex );
 		Assert( pSurface || !m_props.Count() );
 	}
 	if ( pSurface )
@@ -394,6 +401,11 @@ int CJoltSurfaceProps::ParseSurfaceData( const char *pFileName, const char *pTex
 		}
 	} while ( pText );
 
+	{
+		const int defaultIndex = GetSurfaceIndex( "default" );
+		s_defaultSurfaceIndex = ( defaultIndex >= 0 ) ? defaultIndex : 0;
+	}
+
 	if ( !m_init )
 	{
 		m_init = true;
@@ -439,13 +451,14 @@ const CJoltPhysicsMaterial *CJoltSurfaceProps::GetJoltMaterial( int surfaceIndex
 		return pSurface->m_pMaterial.GetPtr();
 
 	// Nothing parsed yet (tools): one shared fallback carrying index 0. Never freed.
-	static CJoltPhysicsMaterial *s_pFallback = nullptr;
-	if ( !s_pFallback )
+	// C++11 magic static: thread-safe one-time init (may be reached from workers).
+	static CJoltPhysicsMaterial *const s_pFallback = []()
 	{
 		JoltEnsureInitialized();
-		s_pFallback = new CJoltPhysicsMaterial( 0 );
-		s_pFallback->AddRef();
-	}
+		CJoltPhysicsMaterial *pMaterial = new CJoltPhysicsMaterial( 0 );
+		pMaterial->AddRef();
+		return pMaterial;
+	}();
 	return s_pFallback;
 }
 

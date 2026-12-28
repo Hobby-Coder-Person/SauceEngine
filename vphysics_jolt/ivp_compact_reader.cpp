@@ -266,7 +266,9 @@ CPhysCollide *JoltCreateCollideFromBuffer( const char *pBuffer, unsigned int siz
 	}
 
 	JoltBuildConvexShapes( pCollide->m_convexes.Base(), pCollide->m_convexes.Count() );
-	if ( !JoltBuildCollideShape( pCollide ) )
+	// Never hand a null solid to game code for valid input: fall back to the
+	// bounding box of the model's vertices when every hull failed.
+	if ( !JoltBuildCollideShape( pCollide ) && !JoltFallbackToBoundingBox( pCollide, index ) )
 	{
 		DevWarning( "vphysics_jolt: could not build a shape for collision model (index %d)\n", index );
 		delete pCollide;

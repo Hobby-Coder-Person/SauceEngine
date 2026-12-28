@@ -14,7 +14,10 @@
 //       - box sweeps cast the box inflated by epsilon (sharp corners, see
 //         ShapeCastSettings::mUseShrunkenShapeAndConvexRadius = false), so
 //         near misses inside epsilon count as hits like IVP's
-//         separating-plane branch;
+//         separating-plane branch; a sweep that starts inside the epsilon
+//         skin is only a (fraction 0) hit when it approaches the surface by
+//         more than 0.1 * epsilon (IVP's rule), so sliding along a surface
+//         the previous trace stopped at is not reported;
 //       - point rays cast a ray and back off by epsilon / dot( dir, normal )
 //         (IVP's contains-origin branch); near misses are not reported.
 //   * contents = IConvexInfo::GetContents( convex game data ) of the hit
@@ -102,6 +105,43 @@ namespace
 
 	constexpr float kStartSolidTolerance = 1e-5f;	// meters
 
+	// Closest-hit sweep collector with IVP's near-miss rule
+	// (CTraceSolver::SweepSingleConvex, separating-plane branch): a hit where
+	// the inflated sweep already lies inside the epsilon skin at the start
+	// (fraction 0) only counts when the sweep approaches the surface by more
+	// than 0.1 * epsilon over its length. Sliding along (or away from) a
+	// surface the previous trace stopped at is therefore not a hit, matching
+	// IVP, instead of a spurious fraction 0 result.
+	class CSweepCollector final : public JPH::CastShapeCollector
+	{
+	public:
+		CSweepCollector( JPH::Vec3Arg delta, float minApproach ) : m_delta( delta ), m_minApproach( minApproach ) {}
+
+		void AddHit( const ResultType &inResult ) override
+		{
+			if ( inResult.mFraction <= 0.0f )
+			{
+				const JPH::Vec3 axis = inResult.mPenetrationAxis.NormalizedOr( JPH::Vec3::sZero() );
+				if ( m_delta.Dot( axis ) <= m_minApproach )
+					return;
+			}
+			const float earlyOut = inResult.GetEarlyOutFraction();
+			if ( !m_bHadHit || earlyOut < GetEarlyOutFraction() )
+			{
+				m_hit = inResult;
+				m_bHadHit = true;
+				UpdateEarlyOutFraction( earlyOut );
+			}
+		}
+
+		JPH::ShapeCastResult	m_hit;
+		bool					m_bHadHit = false;
+
+	private:
+		JPH::Vec3				m_delta;
+		float					m_minApproach;
+	};
+
 	inline JPH::TransformedShape MakeTransformedShape( const JPH::Shape *pShape, JPH::Mat44Arg shapeTransform )
 	{
 		const JPH::Vec3 positionCOM = shapeTransform * pShape->GetCenterOfMass();
@@ -180,6 +220,11 @@ bool JoltTraceRayAgainstShape( const Ray_t &ray, const JPH::Shape *pShape, JPH::
 				else
 				{
 					normal = target.GetWorldSpaceSurfaceNormal( hitID, rayCast.GetPointOnRay( hitFraction ) );
+					// back face hit on a two sided surface (soup / flat ledge, or
+					// the reversed twin of a soup triangle): report the side
+					// facing the ray like IVP so the epsilon backoff applies.
+					if ( normal.Dot( delta ) > 0.0f )
+						normal = -normal;
 					float dist = hitFraction * length;
 					const float dot = ( delta / length ).Dot( normal );
 					if ( dot < 0.0f )
@@ -221,13 +266,13 @@ bool JoltTraceRayAgainstShape( const Ray_t &ray, const JPH::Shape *pShape, JPH::
 			// real overlaps were caught above); triangles: two sided like IVP.
 			settings.mBackFaceModeConvex = JPH::EBackFaceMode::IgnoreBackFaces;
 			settings.mBackFaceModeTriangles = JPH::EBackFaceMode::CollideWithBackFaces;
-			JPH::ClosestHitCollisionCollector<JPH::CastShapeCollector> collector;
+			CSweepCollector collector( delta, 0.1f * epsilon );
 			target.CastShape( shapeCast, settings, JPH::RVec3::sZero(), collector, filter );
-			if ( collector.HadHit() )
+			if ( collector.m_bHadHit )
 			{
-				hitID = collector.mHit.mSubShapeID2;
-				fraction = Clamp( collector.mHit.mFraction, 0.0f, 1.0f );
-				normal = ( -collector.mHit.mPenetrationAxis ).NormalizedOr( -delta / length );
+				hitID = collector.m_hit.mSubShapeID2;
+				fraction = Clamp( collector.m_hit.mFraction, 0.0f, 1.0f );
+				normal = ( -collector.m_hit.mPenetrationAxis ).NormalizedOr( -delta / length );
 				bHit = true;
 			}
 		}
@@ -318,13 +363,14 @@ void CJoltCollision::TraceCollide( const Vector &start, const Vector &end, const
 		JPH::ShapeCastSettings settings;
 		settings.mBackFaceModeConvex = JPH::EBackFaceMode::IgnoreBackFaces;
 		settings.mBackFaceModeTriangles = JPH::EBackFaceMode::CollideWithBackFaces;
-		JPH::ClosestHitCollisionCollector<JPH::CastShapeCollector> collector;
+		// touching at the start while sliding tangentially is not a hit (see CSweepCollector)
+		CSweepCollector collector( delta, 0.1f * SourceToJoltDistance( kCollisionSweepEpsilonInches ) );
 		target.CastShape( shapeCast, settings, JPH::RVec3::sZero(), collector );
-		if ( collector.HadHit() )
+		if ( collector.m_bHadHit )
 		{
 			const JPH::Vec3 dir = delta / length;
-			normal = ( -collector.mHit.mPenetrationAxis ).NormalizedOr( -dir );
-			float dist = collector.mHit.mFraction * length;
+			normal = ( -collector.m_hit.mPenetrationAxis ).NormalizedOr( -dir );
+			float dist = collector.m_hit.mFraction * length;
 			const float dot = dir.Dot( normal );
 			if ( dot < 0.0f )
 				dist += tolerance / dot;

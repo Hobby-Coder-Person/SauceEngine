@@ -25,8 +25,16 @@
 // is set; .phy data always sets it). Havok hinge limits are clockwise (see
 // IVP ConvertRagdollToHinge), so hinge limits / motor speeds are negated.
 //
-// Motor / friction "torque" values are IVP per-step impulses; Jolt wants
-// forces/torques, so they are divided by the environment timestep.
+// Motor / friction values: Havok's hk_Constraint_Limit::m_joint_friction is
+// already a force/torque [Nm] (constraint_limit.h), and game code passes
+// e.g. speed*load*mass/TICK_INTERVAL, so values are used directly (only unit
+// converted). For parity, the Havok local-constraint-system epsilon (0.2,
+// hk_Local_Constraint_System::get_epsilon) is applied where Havok applies it:
+// at init of ragdoll and prismatic limits (init_angular_limit / init_limit
+// scale friction AND desired velocity), and only for non-breakable
+// constraints (breakable ones are built with sys == NULL -> factor 1).
+// Hinge init and the runtime SetAngularMotor / SetLinearMotor calls
+// (set_motor / set_friction / update_friction) apply no epsilon.
 //
 // Breaking: CheckBreak() (called by CJoltEnvironment::PostStep) compares the
 // impulses Jolt applied last step (GetTotalLambda*) against forceLimit
@@ -43,6 +51,7 @@ namespace
 {
 	constexpr float kUnbreakableLimit	= 1e12f;
 	constexpr float kAngleEps			= 1e-5f;
+	constexpr float kHavokLCSEpsilon	= 0.2f;		// hk_Local_Constraint_System::get_epsilon()
 
 	// Live constraint groups (main thread only). Lets a constraint survive its
 	// group being destroyed first without touching freed memory.
@@ -508,7 +517,9 @@ bool CJoltConstraint::InitRagdoll( const constraint_ragdollparams_t &ragdoll )
 			s.MakeFixedAxis( (EAxis)t );
 	}
 
-	const float dt = SafeTimestep( m_pEnv );
+	// Havok init_angular_limit scales friction and desired velocity by the LCS
+	// epsilon (0.2); breakable constraints are created without an LCS (1.0).
+	const float eps = IsBreakable( ragdoll.constraint ) ? 1.0f : kHavokLCSEpsilon;
 	const float refMass = m_pReferenceObject ? m_pReferenceObject->GetMass() : 1.0f;
 	const float sign = ragdoll.useClockwiseRotations ? -1.0f : 1.0f;
 	bool bMotor[3] = { false, false, false };
@@ -526,13 +537,13 @@ bool CJoltConstraint::InitRagdoll( const constraint_ragdollparams_t &ragdoll )
 		else
 			s.SetLimitedAxis( axis, ClampAngle( lo[src] ), ClampAngle( hi[src] ) );
 
-		// IVP: set_motor( DEG2RAD(angularVelocity), torque * refMass ) per step.
+		// IVP: set_motor( DEG2RAD(angularVelocity), torque * refMass ) [Nm], then * eps.
 		const constraint_axislimit_t &ax = ragdoll.axes[src];
-		const float maxTorque = fabsf( ax.torque * refMass ) / dt;
+		const float maxTorque = fabsf( ax.torque * refMass ) * eps;
 		if ( ax.angularVelocity != 0.0f && maxTorque > 0.0f )
 		{
 			s.mMotorSettings[axis].SetTorqueLimit( maxTorque );
-			targetAngVel.SetComponent( j, sign * SourceToJoltAngle( ax.angularVelocity ) );
+			targetAngVel.SetComponent( j, sign * SourceToJoltAngle( ax.angularVelocity ) * eps );
 			bMotor[j] = true;
 		}
 		else if ( maxTorque > 0.0f )
@@ -603,12 +614,12 @@ bool CJoltConstraint::InitHinge( const constraint_hingeparams_t &hinge )
 		s.mLimitsMax = half;
 	}
 
-	const float dt = SafeTimestep( m_pEnv );
 	bool bMotor = false;
 	if ( hinge.hingeAxis.torque != 0.0f )
 	{
-		// "torque is an impulse radians/sec * inertia" (IVP) -> per-step impulse.
-		s.mMotorSettings.SetTorqueLimit( SourceToJoltAngle( fabsf( hinge.hingeAxis.torque ) ) / dt );
+		// IVP set_angular_motor( DEG2RAD(vel), DEG2RAD(torque) ): m_joint_friction
+		// is a torque [Nm]; hinge init copies the limit without LCS epsilon.
+		s.mMotorSettings.SetTorqueLimit( SourceToJoltAngle( fabsf( hinge.hingeAxis.torque ) ) );
 		bMotor = true;
 	}
 
@@ -722,11 +733,13 @@ bool CJoltConstraint::InitSliding( const constraint_slidingparams_t &sliding )
 		s.mLimitsMax = SourceToJoltDistance( half );
 	}
 
-	const float dt = SafeTimestep( m_pEnv );
+	// Havok prismatic init_limit scales friction and desired velocity by the
+	// LCS epsilon (0.2); breakable constraints have no LCS (1.0).
+	const float eps = IsBreakable( sliding.constraint ) ? 1.0f : kHavokLCSEpsilon;
 	bool bMotor = false;
 	if ( sliding.friction != 0.0f )
 	{
-		const float maxForce = SourceToJoltDistance( fabsf( sliding.friction ) ) / dt;
+		const float maxForce = SourceToJoltDistance( fabsf( sliding.friction ) ) * eps;
 		if ( sliding.velocity != 0.0f )
 		{
 			s.mMotorSettings.SetForceLimit( maxForce );
@@ -745,7 +758,7 @@ bool CJoltConstraint::InitSliding( const constraint_slidingparams_t &sliding )
 	if ( bMotor )
 	{
 		pSlider->SetMotorState( JPH::EMotorState::Velocity );
-		pSlider->SetTargetVelocity( SourceToJoltDistance( sliding.velocity ) );
+		pSlider->SetTargetVelocity( SourceToJoltDistance( sliding.velocity ) * eps );
 	}
 
 	JOLT_CONSTRAINT_FINISH( sliding.constraint, sliding.constraint.isActive );
@@ -875,7 +888,8 @@ void CJoltConstraint::SetLinearMotor( float speed, float maxLinearImpulse )
 		return;
 
 	JPH::SliderConstraint *pSlider = static_cast<JPH::SliderConstraint *>( m_pConstraint.GetPtr() );
-	const float maxForce = SourceToJoltDistance( fabsf( maxLinearImpulse ) ) / SafeTimestep( m_pEnv );
+	// hk_Prismatic_Constraint::set_motor: force [N], no LCS epsilon at runtime.
+	const float maxForce = SourceToJoltDistance( fabsf( maxLinearImpulse ) );
 	pSlider->GetMotorSettings().SetForceLimit( maxForce );
 	pSlider->SetTargetVelocity( SourceToJoltDistance( speed ) );
 	pSlider->SetMotorState( maxForce > 0.0f ? JPH::EMotorState::Velocity : JPH::EMotorState::Off );
@@ -887,24 +901,28 @@ void CJoltConstraint::SetAngularMotor( float rotSpeed, float maxAngularImpulse )
 	if ( !m_pConstraint )
 		return;
 
-	const float dt = SafeTimestep( m_pEnv );
 	if ( m_type == JOLT_CONSTRAINT_RAGDOLL && rotSpeed == 0.0f )
 	{
-		// hk_Ragdoll_Constraint::update_friction: same friction on all axes.
+		// hk_Ragdoll_Constraint::update_friction -> set_friction on all axes:
+		// friction torque [Nm], desired velocity zeroed (so stop any motor;
+		// Jolt only applies friction when the axis motor is off).
 		JPH::SixDOFConstraint *pSixDOF = static_cast<JPH::SixDOFConstraint *>( m_pConstraint.GetPtr() );
-		const float friction = SourceToJoltAngle( fabsf( maxAngularImpulse ) ) / dt;
+		const float friction = SourceToJoltAngle( fabsf( maxAngularImpulse ) );
 		for ( int j = 0; j < 3; ++j )
 		{
 			const EAxis axis = (EAxis)( EAxis::RotationX + j );
+			pSixDOF->SetMotorState( axis, JPH::EMotorState::Off );
 			if ( !pSixDOF->IsFixedAxis( axis ) )
 				pSixDOF->SetMaxFriction( axis, friction );
 		}
+		pSixDOF->SetTargetAngularVelocityCS( JPH::Vec3::sZero() );
 		WakeConstraintBodies( m_pEnv, pSixDOF );
 	}
 	else if ( m_type == JOLT_CONSTRAINT_HINGE )
 	{
 		JPH::HingeConstraint *pHinge = static_cast<JPH::HingeConstraint *>( m_pConstraint.GetPtr() );
-		const float maxTorque = SourceToJoltAngle( fabsf( maxAngularImpulse ) ) / dt;
+		// hk_Hinge_Constraint::set_motor: torque [Nm], no LCS epsilon at runtime.
+		const float maxTorque = SourceToJoltAngle( fabsf( maxAngularImpulse ) );
 		pHinge->GetMotorSettings().SetTorqueLimit( maxTorque );
 		pHinge->SetTargetAngularVelocity( -SourceToJoltAngle( rotSpeed ) );
 		pHinge->SetMotorState( maxTorque > 0.0f ? JPH::EMotorState::Velocity : JPH::EMotorState::Off );

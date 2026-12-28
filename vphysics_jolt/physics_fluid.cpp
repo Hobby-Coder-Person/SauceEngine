@@ -203,7 +203,16 @@ void CJoltFluidController::Simulate( float dt )
 		const float fluidDensity = m_flDensity * pObject->GetBuoyancyRatio();
 		const float buoyancy = fluidDensity * totalVolume * invMass;
 
+		// Body::ApplyBuoyancyImpulse scales the buoyant force by the body's
+		// gravity factor, but IVP buoyancy is independent of the object's
+		// gravity (EnableGravity(false) objects still float). Evaluate it with
+		// a gravity factor of 1 and restore the body's own factor afterwards
+		// (exact, and also correct for factor 0; drag does not use gravity).
+		JPH::MotionProperties *pMotion = pBody->GetMotionProperties();
+		const float gravityFactor = pMotion->GetGravityFactor();
+		pMotion->SetGravityFactor( 1.0f );
 		pBody->ApplyBuoyancyImpulse( totalVolume, submergedVolume, centerOfBuoyancy, buoyancy,
 			linearDrag, angularDrag, fluidVelocity, gravity, dt );
+		pMotion->SetGravityFactor( gravityFactor );
 	}
 }

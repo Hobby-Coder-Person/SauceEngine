@@ -27,9 +27,11 @@ namespace
 	// A brand-new contact raises collision events if it approaches faster than
 	// this (or if it is the first contact between the two objects).
 	constexpr float kMinImpactSpeed			= 0.05f;	// m/s (~2 in/s)
-	// A persisting (speculative) contact that is hit again this hard is a new impact.
-	constexpr float kReimpactSpeed			= 0.5f;		// m/s (~20 in/s)
-	constexpr float kReimpactMinInterval	= 0.05f;	// s
+	// A persisting contact raises a new impact when the pair goes from
+	// resting/separating to approaching (see DispatchEvents), or when it is
+	// hit again this hard regardless of the previous step.
+	constexpr float kReimpactSpeed			= 0.3f;		// m/s (~12 in/s)
+	constexpr float kReimpactMinInterval	= 0.03f;	// s (~2 steps)
 	// IVP only reported scrapes above this (energy per unit mass per second, SI).
 	constexpr float kFrictionEnergyMin		= 0.05f;
 
@@ -68,6 +70,10 @@ namespace
 		int		contactCount	= 0;		// solid sub-shape contacts in the cache
 		int		sensorCount		= 0;		// sensor (trigger/fluid) sub-shape overlaps
 		float	lastImpactTime	= -1000.0f;	// simulation time of the last collision event
+		// max approach speed over the pair's contacts, this and the previous step
+		float	stepTime		= -1000.0f;
+		float	stepApproach	= 0.0f;
+		float	prevApproach	= 0.0f;
 	};
 
 	// Pre-solve velocities of both bodies of a contact event (world, Jolt units).
@@ -648,11 +654,31 @@ void CJoltContactListener::DispatchEvents( float dt )
 		if ( bNewContact && ps.contactCount++ == 0 )
 			bStartTouch = true;
 
+		// per-step approach history of the object pair
+		if ( ps.stepTime != now )
+		{
+			const bool bConsecutive = ( now - ps.stepTime ) <= dt * 1.5f;
+			ps.prevApproach = bConsecutive ? ps.stepApproach : 0.0f;
+			ps.stepApproach = 0.0f;
+			ps.stepTime = now;
+		}
+		const float prevApproach = ps.prevApproach;
+		ps.stepApproach = JPH::max( ps.stepApproach, approach );
+
 		bool bImpact;
 		if ( ev.type == JoltContactEvent_t::CONTACT_ADDED )
+		{
 			bImpact = bStartTouch || approach > kMinImpactSpeed;
+		}
 		else
-			bImpact = approach > kReimpactSpeed && ( now - ps.lastImpactTime ) > kReimpactMinInterval;
+		{
+			// Contact velocities are pre-solve, so a resting pair "approaches"
+			// by about |g|*dt every step: anything at or below that is resting.
+			const float restSpeed = JPH::max( kMinImpactSpeed, gravityLength * dt * 1.5f );
+			const bool bNewlyApproaching = approach > restSpeed && prevApproach <= restSpeed;	// separating/resting -> approaching
+			const bool bHard = approach > JPH::max( kReimpactSpeed, restSpeed );
+			bImpact = ( bNewlyApproaching || bHard ) && ( now - ps.lastImpactTime ) > kReimpactMinInterval;
+		}
 
 		// copy everything the callbacks need: game code may destroy objects
 		// (and thereby erase cache entries) from inside the callbacks.

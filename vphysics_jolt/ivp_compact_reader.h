@@ -156,6 +156,11 @@ void		JoltBuildConvexShapes( CPhysConvex **ppConvexes, int count );
 // applies m_massCenter (m_pShape). Soup collides rebuild their MeshShape.
 bool		JoltBuildCollideShape( CPhysCollide *pCollide );
 
+// Fallback for a loaded collide whose hulls all failed to build: replaces its
+// convexes with one bounding box convex of their vertices (DevWarning) and
+// rebuilds the shape. False when there is no geometry to bound.
+bool		JoltFallbackToBoundingBox( CPhysCollide *pCollide, int index );
+
 // Wraps m_pBaseShape in an OffsetCenterOfMassShape so that its COM equals
 // m_massCenter (no wrapper when they already match).
 void		JoltApplyMassCenter( CPhysCollide *pCollide );
