@@ -1,48 +1,141 @@
-# Source Engine
-[![GitHub Actions Status](https://github.com/nillerusr/source-engine/actions/workflows/build.yml/badge.svg)](https://github.com/nillerusr/source-engine/actions/workflows/build.yml) [![GitHub Actions Status](https://github.com/nillerusr/source-engine/actions/workflows/tests.yml/badge.svg)](https://github.com/nillerusr/source-engine/actions/workflows/tests.yml)
- Discord: [![Discord Server](https://img.shields.io/discord/672055862608658432.svg)](https://discord.gg/hZRB7WMgGw)
- 
+# Sauce Engine
 
-Information from [wikipedia](https://wikipedia.org/wiki/Source_(game_engine)):
+**Sauce** is a modernized fork of the Source engine. It is based on
+[nillerusr/source-engine](https://github.com/nillerusr/source-engine), which
+builds on the TF2 2018 source leak. Sauce adds modern physics, navmesh-based
+NPC navigation, server monitoring and a set of performance fixes.
 
-Source is a 3D game engine developed by Valve.
-It debuted as the successor to GoldSrc with Half-Life: Source in June 2004,
-followed by Counter-Strike: Source and Half-Life 2 later that year.
-Source does not have a concise version numbering scheme; instead, it was released in incremental versions
+> **Not for commercial use.** The engine code comes from Valve's leaked source.
+> You may not sell it, or anything built from it.
 
-Source code is based on TF2 2018 leak. Don't use it for commercial purposes.
+> **Status: work in progress.** The additions below are being written and
+> brought up now. Check each section for what is finished.
 
-This project is using waf buildsystem. If you have waf-related questions look https://waf.io/book
+---
 
-# Features:
-- Android, OSX, FreeBSD, Windows, Linux( glibc, musl ) support
-- Arm support( except windows )
-- 64bit support
-- Modern toolchains support
-- Fixed many undefined behaviours
-- Touch support( even on windows/linux/osx )
-- VTF 7.5 support
-- PBR support
-- bsp v19-v21 support( bsp v21 support is partial, portal 2 and csgo maps works fine )
-- mdl v46-49 support
-- Removed useless/unnecessary dependencies
-- Achivement system working without steam
-- Fixed many bugs
-- Serverbrowser works without steam
+## What Sauce adds
 
-# Current tasks
-- Rewrite materialsystem for OpenGL render
-- dxvk-native support
-- Elbrus port
-- Bink audio support( for video_bink )
+### Jolt Physics backend (`--physics=jolt`)
+- `vphysics_jolt/` is a new physics module that implements Source's
+  `vphysics` interfaces on top of [Jolt Physics](https://github.com/jrouwe/JoltPhysics).
+  It covers rigid bodies, collision models (`.phy`), traces, constraints,
+  ragdolls, motion and shadow controllers, fluids, the player controller and
+  vehicles.
+- It builds to the same `vphysics.dll` / `vphysics.so`, so the launcher and
+  dedicated server load it with no code changes.
+- Jolt runs simulation on a multi-threaded job system sized to your CPU.
+- The original IVP physics stays the default (`--physics=ivp`).
 
-# How to Build?
-- [Building instructions(EN)](https://github.com/nillerusr/source-engine/wiki/Source-Engine-(EN))
-- [Building instructions(RU)](https://github.com/nillerusr/source-engine/wiki/Source-Engine-(RU))
+### Recast/Detour navmesh for NPCs
+- `recastnav/` is a static library built from
+  [Recast Navigation](https://github.com/recastnavigation/recastnavigation)
+  (Recast, Detour, DetourCrowd, DetourTileCache).
+- `game/server/recast/` builds a tiled navmesh from world brushes,
+  displacements and static props. It saves the mesh to `maps/<map>.rcnav` and
+  loads it again when the level loads.
+- NPCs fall back to the navmesh when a map has no node graph, or when the
+  node route fails. `ai_use_recast` controls this:
+  - `0`: off
+  - `1`: fallback (default)
+  - `2`: prefer the navmesh
+- Commands and settings: `recast_build`, `recast_save`, `recast_load`,
+  `recast_clear`, `recast_testpath`, `recast_debug 0/1/2`, `recast_autobuild`.
 
-# Support me
-BTC: `bc1qnjq92jj9uqjtafcx2zvnwd48q89hgtd6w8a6na`
+### Server metrics for Apache HertzBeat / Prometheus
+- The server can serve a `GET /metrics` endpoint in Prometheus text format,
+  on both dedicated and listen servers. It reports:
+  - fps and frame time
+  - CPU
+  - players and connections
+  - network in/out
+  - memory
+  - edicts
+  - uptime
+  - map and hostname
+- It is **off by default** and bound to localhost. Settings: `sv_metrics_enable`,
+  `sv_metrics_port` (27020), `sv_metrics_ip`, `sv_metrics_allow` (IP/CIDR
+  allowlist) and `sv_metrics_token` (bearer token).
+- `hertzbeat/app-source_engine.yml` is a ready-made
+  [HertzBeat](https://hertzbeat.apache.org) monitor template. See
+  [hertzbeat/README.md](hertzbeat/README.md).
 
-ETH: `0x5d0D561146Ed758D266E59B56e85Af0b03ABAF46`
+### Performance and toolchain fixes
+- **CPU detection fix.** The old CPUID code reported 1 core on most modern
+  CPUs, which silently turned off multithreaded D3D and queued rendering. Core
+  counts now come from the OS.
+- **Job threads.** The pools scale with your physical cores (up to 8). Before,
+  they were hard-capped at 3–4.
+- **Frame pacing.** A 1 ms Windows timer and a high-resolution waitable timer
+  make `fps_max` limiting accurate.
+- **x64 SIMD math.** The SSE paths for sqrt, rsqrt, VectorNormalize and SIMD
+  int conversion are now enabled in 64-bit builds. Before, these fell back to
+  plain C.
+- **Release builds.** MSVC release builds now use `/OPT:REF /OPT:ICF /Gw`,
+  turn off incremental linking, use a correct x64 subsystem version, and LTO
+  now actually works for static libraries.
 
-XMR: `48iXvX61MU24m5VGc77rXQYKmoww3dZh6hn7mEwDaLVTfGhyBKq2teoPpeBq6xvqj4itsGh6EzNTzBty6ZDDevApCFNpsJ`
+---
+
+## Building
+
+Sauce uses the [waf](https://waf.io/book) build system and needs Python 3.
+
+```sh
+git clone --recursive https://github.com/Hobby-Coder-Person/SauceEngine.git
+cd SauceEngine
+python waf configure -T release --build-games=hl2 --prefix=out
+python waf build
+python waf install
+```
+
+On Windows, install Visual Studio 2022 (or its Build Tools) with the C++
+workload. waf finds it on its own.
+
+### Configure options
+
+| Option | Values | What it does |
+|---|---|---|
+| `-T`, `--build-type` | `release`, `debug`, `fast`, `fastnative`, ... | Build type (required) |
+| `--build-games` | `hl2`, `episodic`, `hl2mp`, `portal`, `hl1`, `cstrike`, `dod` | Which game DLLs to build |
+| `--physics` | `ivp` (default), `jolt` | Physics backend |
+| `--enable-lto` | | Link-time optimization (MSVC LTCG / `-flto`) |
+| `--simd` | `default`, `sse2`, `avx`, `avx2` | Raise the CPU baseline (applies to all targets) |
+| `--simd-quaternion` | | SIMD quaternion bone math (changes FP results; opt-in) |
+| `--pgo` | `off`, `instrument`, `optimize` | MSVC profile-guided optimization (needs `--enable-lto`) |
+| `-d`, `--dedicated` | | Build the dedicated server |
+| `-4`, `--32bits` | | 32-bit build |
+| `--tests` | | Build the unit tests |
+
+`--simd` and `--simd-quaternion` change floating-point results. Client and
+server must be built with the same values.
+
+### Running
+You need the game content of a game you own (for example Half-Life 2). Copy
+the installed `out/` files next to that content, as you would with upstream
+source-engine.
+
+---
+
+## Inherited from source-engine
+These come from upstream source-engine:
+- Windows, Linux (glibc/musl), Android, macOS, FreeBSD
+- ARM and 64-bit
+- modern toolchains
+- touch input
+- VTF 7.5
+- PBR
+- BSP v19–v21
+- MDL v46–49
+- achievements without Steam
+- a server browser without Steam
+
+## Credits and licenses
+- Upstream: [nillerusr/source-engine](https://github.com/nillerusr/source-engine)
+  and its contributors.
+- [Jolt Physics](https://github.com/jrouwe/JoltPhysics): MIT. See `jolt/LICENSE`.
+- [Recast Navigation](https://github.com/recastnavigation/recastnavigation):
+  zlib. See `recastnav/License.txt`.
+- [Apache HertzBeat](https://github.com/apache/hertzbeat): Apache-2.0. Only a
+  monitor template is shipped here; HertzBeat itself is not part of the engine.
+- Source engine code © Valve Corporation. See `LICENSE` and
+  `thirdpartylegalnotices.txt`.
