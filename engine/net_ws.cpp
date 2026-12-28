@@ -14,6 +14,7 @@
 #include "net_ws_queued_packet_sender.h"
 #include "fmtstr.h"
 #include "master.h"
+#include "sv_metrics.h"
 
 // memdbgon must be the last include file in a .cpp file!!!
 #include "tier0/memdbgon.h"
@@ -2976,6 +2977,7 @@ void NET_RunFrame( double flRealtime )
 	NET_SetTime( flRealtime );
 
 	RCONServer().RunFrame();
+	MetricsServer().RunFrame(); // Prometheus /metrics endpoint (sv_metrics_enable)
 
 #ifdef ENABLE_RPT
 	RPTServer().RunFrame();

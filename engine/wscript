@@ -59,6 +59,7 @@ def build(bld):
 		'server_pch.cpp',
 		'sv_ipratelimit.cpp',
 		'sv_rcon.cpp',
+		'sv_metrics.cpp',
 		'sv_steamauth.cpp',
 		'sv_uploaddata.cpp',
 		'sv_uploadgamestats.cpp',

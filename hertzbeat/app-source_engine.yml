@@ -1,0 +1,564 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Source Engine (srcds / listen server) monitor template.
+# Scrapes the engine's built-in Prometheus endpoint (engine/sv_metrics.cpp),
+# enabled on the game server with: sv_metrics_enable 1
+# The monitoring type category：service-application service monitoring db-database monitoring custom-custom monitoring os-operating system monitoring mid-middleware
+category: service
+# The monitoring type eg: linux windows tomcat mysql aws...
+app: source_engine
+# The monitoring i18n name
+name:
+  zh-CN: Source 引擎服务器
+  en-US: Source Engine Server
+  ja-JP: Source エンジンサーバー
+# The description and help of this monitoring type
+help:
+  zh-CN: HertzBeat 通过 Source 引擎内置的 Prometheus 指标接口（默认端口 <i>27020</i> 的 <i>/metrics</i> 路径）采集游戏服务器的帧率、CPU、玩家数、网络流量、内存等指标。<br><span class='help_module_span'>⚠️注意：需要在服务器上设置 sv_metrics_enable 1，并通过 sv_metrics_ip / sv_metrics_allow 允许 HertzBeat 访问。若设置了 sv_metrics_token，请填写相同的令牌。</span>
+  en-US: HertzBeat monitors a Source Engine game server (frame rate, CPU, players, network traffic, memory, edicts) through the engine's built-in Prometheus endpoint (default at the <i>/metrics</i> path on port <i>27020</i>).<br><span class='help_module_span'>Note - set sv_metrics_enable 1 on the server and allow HertzBeat's address via sv_metrics_ip / sv_metrics_allow. If sv_metrics_token is set, enter the same token here.</span>
+  ja-JP: HertzBeat は Source エンジン内蔵の Prometheus エンドポイント（デフォルトではポート <i>27020</i> の <i>/metrics</i> パス）から、フレームレート・CPU・プレイヤー数・ネットワーク・メモリ等の指標を収集します。<br><span class='help_module_span'>⚠️注意：サーバーで sv_metrics_enable 1 を設定し、sv_metrics_ip / sv_metrics_allow で HertzBeat からのアクセスを許可してください。sv_metrics_token を設定した場合は同じトークンを入力してください。</span>
+helpLink:
+  zh-CN: https://hertzbeat.apache.org/zh-cn/docs/help/prometheus/
+  en-US: https://hertzbeat.apache.org/docs/help/prometheus/
+# Input params define for monitoring(render web ui by the definition)
+params:
+  # field-param field key
+  - field: host
+    # name-param field display i18n name
+    name:
+      zh-CN: 目标Host
+      en-US: Target Host
+      ja-JP: 目標ホスト
+    # type-param field type(most mapping the html input type)
+    type: host
+    # required-true or false
+    required: true
+  - field: port
+    name:
+      zh-CN: 端口
+      en-US: Port
+      ja-JP: ポート
+    # type-param field type(most mapping the html input type)
+    type: number
+    # when type is number, range is required
+    range: '[0,65535]'
+    # default value: sv_metrics_port
+    defaultValue: 27020
+    required: true
+  - field: token
+    name:
+      zh-CN: 访问令牌
+      en-US: Bearer Token
+      ja-JP: アクセストークン
+    # value of sv_metrics_token, sent as "Authorization: Bearer <token>"
+    type: password
+    required: false
+  - field: timeout
+    name:
+      zh-CN: 查询超时时间
+      en-US: Query Timeout
+      ja-JP: クエリタイムアウト
+    type: number
+    required: false
+    # hide param-true or false
+    hide: true
+    defaultValue: 6000
+  # field-param field key
+  - field: ssl
+    # name-param field display i18n name
+    name:
+      zh-CN: 启用HTTPS
+      en-US: HTTPS
+      ja-JP: HTTPS
+    # type-param field type(most mapping the html input type)
+    type: boolean
+    hide: true
+# collect metrics config list
+# each metrics group name must exactly match a Prometheus metric family name exposed by the engine's /metrics
+metrics:
+  # availability
+  - name: srcds_up
+    i18n:
+      zh-CN: 可用性
+      en-US: Availability
+      ja-JP: 可用性
+    # priority 0's metrics is availability metrics, it will be scheduled first, only availability metrics collect success will the scheduling continue
+    priority: 0
+    fields:
+      - field: up
+        type: 0
+        i18n:
+          zh-CN: 是否在线(1在线)
+          en-US: Up (1=yes)
+          ja-JP: 稼働(1=稼働)
+    aliasFields:
+      - value
+    calculates:
+      - up=value
+    protocol: http
+    http:
+      host: ^_^host^_^
+      port: ^_^port^_^
+      url: /metrics
+      timeout: ^_^timeout^_^
+      ssl: ^_^ssl^_^
+      method: GET
+      authorization:
+        type: Bearer Token
+        bearerTokenToken: ^_^token^_^
+      parseType: prometheus
+  # performance - frame rate
+  - name: srcds_fps
+    i18n:
+      zh-CN: 帧率
+      en-US: Frame Rate
+      ja-JP: フレームレート
+    priority: 1
+    fields:
+      - field: fps
+        type: 0
+        i18n:
+          zh-CN: 服务器帧率
+          en-US: Server FPS
+          ja-JP: サーバーFPS
+    aliasFields:
+      - value
+    calculates:
+      - fps=value
+    protocol: http
+    http:
+      host: ^_^host^_^
+      port: ^_^port^_^
+      url: /metrics
+      timeout: ^_^timeout^_^
+      ssl: ^_^ssl^_^
+      method: GET
+      authorization:
+        type: Bearer Token
+        bearerTokenToken: ^_^token^_^
+      parseType: prometheus
+  # performance - frame time (seconds -> ms)
+  - name: srcds_frametime_seconds
+    i18n:
+      zh-CN: 帧时间
+      en-US: Frame Time
+      ja-JP: フレーム時間
+    priority: 1
+    fields:
+      - field: frametime
+        type: 0
+        unit: ms
+        i18n:
+          zh-CN: 帧时间
+          en-US: Frame Time
+          ja-JP: フレーム時間
+    aliasFields:
+      - value
+    calculates:
+      - frametime=value * 1000
+    protocol: http
+    http:
+      host: ^_^host^_^
+      port: ^_^port^_^
+      url: /metrics
+      timeout: ^_^timeout^_^
+      ssl: ^_^ssl^_^
+      method: GET
+      authorization:
+        type: Bearer Token
+        bearerTokenToken: ^_^token^_^
+      parseType: prometheus
+  # performance - cpu (fraction -> percent)
+  - name: srcds_cpu_usage
+    i18n:
+      zh-CN: CPU使用率
+      en-US: CPU Usage
+      ja-JP: CPU使用率
+    priority: 1
+    fields:
+      - field: cpu
+        type: 0
+        unit: '%'
+        i18n:
+          zh-CN: CPU使用率
+          en-US: CPU Usage
+          ja-JP: CPU使用率
+    aliasFields:
+      - value
+    calculates:
+      - cpu=value * 100
+    protocol: http
+    http:
+      host: ^_^host^_^
+      port: ^_^port^_^
+      url: /metrics
+      timeout: ^_^timeout^_^
+      ssl: ^_^ssl^_^
+      method: GET
+      authorization:
+        type: Bearer Token
+        bearerTokenToken: ^_^token^_^
+      parseType: prometheus
+  # players - connected
+  - name: srcds_players
+    i18n:
+      zh-CN: 玩家数
+      en-US: Players
+      ja-JP: プレイヤー数
+    priority: 1
+    fields:
+      - field: players
+        type: 0
+        i18n:
+          zh-CN: 在线玩家
+          en-US: Players
+          ja-JP: プレイヤー
+    aliasFields:
+      - value
+    calculates:
+      - players=value
+    protocol: http
+    http:
+      host: ^_^host^_^
+      port: ^_^port^_^
+      url: /metrics
+      timeout: ^_^timeout^_^
+      ssl: ^_^ssl^_^
+      method: GET
+      authorization:
+        type: Bearer Token
+        bearerTokenToken: ^_^token^_^
+      parseType: prometheus
+  # players - bots
+  - name: srcds_bots
+    i18n:
+      zh-CN: 机器人数
+      en-US: Bots
+      ja-JP: ボット数
+    priority: 1
+    fields:
+      - field: bots
+        type: 0
+        i18n:
+          zh-CN: 机器人
+          en-US: Bots
+          ja-JP: ボット
+    aliasFields:
+      - value
+    calculates:
+      - bots=value
+    protocol: http
+    http:
+      host: ^_^host^_^
+      port: ^_^port^_^
+      url: /metrics
+      timeout: ^_^timeout^_^
+      ssl: ^_^ssl^_^
+      method: GET
+      authorization:
+        type: Bearer Token
+        bearerTokenToken: ^_^token^_^
+      parseType: prometheus
+  # players - slots
+  - name: srcds_max_players
+    i18n:
+      zh-CN: 最大玩家数
+      en-US: Max Players
+      ja-JP: 最大プレイヤー数
+    priority: 1
+    fields:
+      - field: max_players
+        type: 0
+        i18n:
+          zh-CN: 最大玩家数
+          en-US: Max Players
+          ja-JP: 最大プレイヤー数
+    aliasFields:
+      - value
+    calculates:
+      - max_players=value
+    protocol: http
+    http:
+      host: ^_^host^_^
+      port: ^_^port^_^
+      url: /metrics
+      timeout: ^_^timeout^_^
+      ssl: ^_^ssl^_^
+      method: GET
+      authorization:
+        type: Bearer Token
+        bearerTokenToken: ^_^token^_^
+      parseType: prometheus
+  # players - connections since map start
+  - name: srcds_connections
+    i18n:
+      zh-CN: 连接数
+      en-US: Connections
+      ja-JP: 接続数
+    priority: 1
+    fields:
+      - field: connections
+        type: 0
+        i18n:
+          zh-CN: 本图累计连接数
+          en-US: Connections This Map
+          ja-JP: マップ内接続数
+    aliasFields:
+      - value
+    calculates:
+      - connections=value
+    protocol: http
+    http:
+      host: ^_^host^_^
+      port: ^_^port^_^
+      url: /metrics
+      timeout: ^_^timeout^_^
+      ssl: ^_^ssl^_^
+      method: GET
+      authorization:
+        type: Bearer Token
+        bearerTokenToken: ^_^token^_^
+      parseType: prometheus
+  # network - inbound
+  - name: srcds_net_in_bytes_per_second
+    i18n:
+      zh-CN: 入站流量
+      en-US: Network In
+      ja-JP: 受信トラフィック
+    priority: 2
+    fields:
+      - field: net_in
+        type: 0
+        unit: KB/s
+        i18n:
+          zh-CN: 入站速率
+          en-US: Inbound Rate
+          ja-JP: 受信レート
+    aliasFields:
+      - value
+    calculates:
+      - net_in=value
+    units:
+      - net_in=B->KB
+    protocol: http
+    http:
+      host: ^_^host^_^
+      port: ^_^port^_^
+      url: /metrics
+      timeout: ^_^timeout^_^
+      ssl: ^_^ssl^_^
+      method: GET
+      authorization:
+        type: Bearer Token
+        bearerTokenToken: ^_^token^_^
+      parseType: prometheus
+  # network - outbound
+  - name: srcds_net_out_bytes_per_second
+    i18n:
+      zh-CN: 出站流量
+      en-US: Network Out
+      ja-JP: 送信トラフィック
+    priority: 2
+    fields:
+      - field: net_out
+        type: 0
+        unit: KB/s
+        i18n:
+          zh-CN: 出站速率
+          en-US: Outbound Rate
+          ja-JP: 送信レート
+    aliasFields:
+      - value
+    calculates:
+      - net_out=value
+    units:
+      - net_out=B->KB
+    protocol: http
+    http:
+      host: ^_^host^_^
+      port: ^_^port^_^
+      url: /metrics
+      timeout: ^_^timeout^_^
+      ssl: ^_^ssl^_^
+      method: GET
+      authorization:
+        type: Bearer Token
+        bearerTokenToken: ^_^token^_^
+      parseType: prometheus
+  # resources - process memory
+  - name: srcds_memory_bytes
+    i18n:
+      zh-CN: 内存
+      en-US: Memory
+      ja-JP: メモリ
+    priority: 2
+    fields:
+      - field: memory
+        type: 0
+        unit: MB
+        i18n:
+          zh-CN: 进程内存
+          en-US: Process Memory
+          ja-JP: プロセスメモリ
+    aliasFields:
+      - value
+    calculates:
+      - memory=value
+    units:
+      - memory=B->MB
+    protocol: http
+    http:
+      host: ^_^host^_^
+      port: ^_^port^_^
+      url: /metrics
+      timeout: ^_^timeout^_^
+      ssl: ^_^ssl^_^
+      method: GET
+      authorization:
+        type: Bearer Token
+        bearerTokenToken: ^_^token^_^
+      parseType: prometheus
+  # resources - edicts
+  - name: srcds_edicts_used
+    i18n:
+      zh-CN: 实体数
+      en-US: Edicts
+      ja-JP: エディクト数
+    priority: 2
+    fields:
+      - field: edicts
+        type: 0
+        i18n:
+          zh-CN: 已用实体
+          en-US: Edicts Used
+          ja-JP: 使用中エディクト
+    aliasFields:
+      - value
+    calculates:
+      - edicts=value
+    protocol: http
+    http:
+      host: ^_^host^_^
+      port: ^_^port^_^
+      url: /metrics
+      timeout: ^_^timeout^_^
+      ssl: ^_^ssl^_^
+      method: GET
+      authorization:
+        type: Bearer Token
+        bearerTokenToken: ^_^token^_^
+      parseType: prometheus
+  # resources - uptime
+  - name: srcds_uptime_seconds
+    i18n:
+      zh-CN: 运行时间
+      en-US: Uptime
+      ja-JP: 稼働時間
+    priority: 2
+    fields:
+      - field: uptime
+        type: 0
+        unit: s
+        i18n:
+          zh-CN: 运行时间
+          en-US: Uptime
+          ja-JP: 稼働時間
+    aliasFields:
+      - value
+    calculates:
+      - uptime=value
+    protocol: http
+    http:
+      host: ^_^host^_^
+      port: ^_^port^_^
+      url: /metrics
+      timeout: ^_^timeout^_^
+      ssl: ^_^ssl^_^
+      method: GET
+      authorization:
+        type: Bearer Token
+        bearerTokenToken: ^_^token^_^
+      parseType: prometheus
+  # resources - map changes
+  - name: srcds_map_changes_total
+    i18n:
+      zh-CN: 换图次数
+      en-US: Map Changes
+      ja-JP: マップ変更回数
+    priority: 2
+    fields:
+      - field: map_changes
+        type: 0
+        i18n:
+          zh-CN: 换图次数
+          en-US: Map Changes
+          ja-JP: マップ変更回数
+    aliasFields:
+      - value
+    calculates:
+      - map_changes=value
+    protocol: http
+    http:
+      host: ^_^host^_^
+      port: ^_^port^_^
+      url: /metrics
+      timeout: ^_^timeout^_^
+      ssl: ^_^ssl^_^
+      method: GET
+      authorization:
+        type: Bearer Token
+        bearerTokenToken: ^_^token^_^
+      parseType: prometheus
+  # info - static labels (map, hostname, version); label names map directly to fields
+  - name: srcds_info
+    i18n:
+      zh-CN: 服务器信息
+      en-US: Server Info
+      ja-JP: サーバー情報
+    priority: 3
+    fields:
+      - field: map
+        type: 1
+        label: true
+        i18n:
+          zh-CN: 地图
+          en-US: Map
+          ja-JP: マップ
+      - field: hostname
+        type: 1
+        label: true
+        i18n:
+          zh-CN: 主机名
+          en-US: Hostname
+          ja-JP: ホスト名
+      - field: version
+        type: 1
+        i18n:
+          zh-CN: 版本
+          en-US: Version
+          ja-JP: バージョン
+    protocol: http
+    http:
+      host: ^_^host^_^
+      port: ^_^port^_^
+      url: /metrics
+      timeout: ^_^timeout^_^
+      ssl: ^_^ssl^_^
+      method: GET
+      authorization:
+        type: Bearer Token
+        bearerTokenToken: ^_^token^_^
+      parseType: prometheus
