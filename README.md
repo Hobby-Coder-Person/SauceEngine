@@ -69,6 +69,37 @@ NPC navigation, server monitoring and a set of performance fixes.
   [HertzBeat](https://hertzbeat.apache.org) monitor template. See
   [hertzbeat/README.md](hertzbeat/README.md).
 
+### Splash fluid (`sauce_fluid_*`)
+A port of [Splash](https://github.com/matsuoka-601/Splash)'s MLS-MPM fluid
+solver, running inside the HL2 client (`game/client/sauce_fluid/`). Splash runs
+on WebGPU compute shaders; this engine has Direct3D 9, so the solver runs on the
+CPU with Splash's kernels and constants: P2G momentum, P2G stress (Tait
+pressure, viscosity), grid update and G2P.
+- The scatter passes are slab-coloured: particles are sorted into 4-cell
+  x-slabs, and even and odd slabs run in parallel without atomics. The gathers
+  run on the engine thread pool.
+- When the fluid is spawned, every grid cell is tested against the map. Water
+  pools on floors and stops at walls.
+- Your body is a moving solid that pushes the water, replacing Splash's mouse.
+- Drawn like Splash's particle mode: lit spheres, tinted by the map's lighting,
+  turning to foam with speed.
+
+Console commands:
+
+| Command | What it does |
+|---|---|
+| `sauce_fluid_spawn [particles] [width] [height]` | Drops a dam-break block in front of you. Defaults: 20000 particles, 40×32 cells. |
+| `sauce_fluid_clear` | Removes the fluid. |
+| `sauce_fluid_stats` | Prints the particle count and step/draw times. |
+
+Tuning cvars: `sauce_fluid_cellsize` (world units per cell, default 4),
+`sauce_fluid_radius`, `sauce_fluid_color`, `sauce_fluid_push`, and Splash's
+`sauce_fluid_stiffness`, `sauce_fluid_restdensity`, `sauce_fluid_viscosity`,
+`sauce_fluid_gravity` and `sauce_fluid_dt`.
+
+Measured in a 4-core VM: 14,326 particles take 4.7 ms per step and 0.4 ms to
+draw. The fluid is client-side only: each player sees their own.
+
 ### Performance and toolchain fixes
 - **CPU detection fix.** The old CPUID code reported 1 core on most modern
   CPUs, which silently turned off multithreaded D3D and queued rendering. Core
@@ -138,8 +169,13 @@ You need the game content of a game you own (for example Half-Life 2).
    hl2_launcher.exe -game hl2 -windowed -w 1600 -h 900 -novid -dxlevel 95 -console
    ```
    `-dxlevel 95` is needed; without it the engine may pick a DirectX 8 path and
-   stop with "unknown shader". Use `map d1_trainstation_01` in the console to
-   start the campaign.
+   stop with "unknown shader". Start the campaign from **New Game**: it makes
+   the chapter autosave. After you die, HL2 reloads your last save, so a game
+   started with `map ...` has nothing to reload until you save.
+   The DirectX 9 renderer needs `d3dx9_43.dll`. If the game closes straight
+   away on a fresh Windows, install the DirectX End-User Runtime (June 2010).
+   Don't put HL2 Deathmatch content in `hl2/custom`: its weapon scripts and
+   models replace HL2's, and weapons stop working.
 4. Physics: a `--physics=jolt` build's `vphysics.dll` replaces the IVP one in
    `bin/`. Keep both and copy the one you want over `bin\vphysics.dll` while
    the game is closed.
@@ -165,6 +201,8 @@ These come from upstream source-engine:
 - [Jolt Physics](https://github.com/jrouwe/JoltPhysics): MIT. See `jolt/LICENSE`.
 - [Recast Navigation](https://github.com/recastnavigation/recastnavigation):
   zlib. See `recastnav/License.txt`.
+- [Splash](https://github.com/matsuoka-601/Splash): MIT, © 2025 matsuoka-601.
+  See `game/client/sauce_fluid/LICENSE.splash`.
 - [Apache HertzBeat](https://github.com/apache/hertzbeat): Apache-2.0. Only a
   monitor template is shipped here; HertzBeat itself is not part of the engine.
 - Source engine code © Valve Corporation. See `LICENSE` and
