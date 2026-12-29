@@ -16,6 +16,8 @@
 #include "tier1/checksum_crc.h"
 #include "ndebugoverlay.h"
 #include "world.h"
+#include "ai_basenpc.h"
+#include "ai_default.h"
 
 // memdbgon must be the last include file in a .cpp file!!!
 #include "tier0/memdbgon.h"
@@ -671,6 +673,23 @@ bool CRecastNavMesh::RandomPoint( Vector *pOut ) const
 	return true;
 }
 
+bool CRecastNavMesh::RandomPointAround( const Vector &vCenter, float flRadius, Vector *pOut ) const
+{
+	if ( !IsLoaded() )
+		return false;
+	float pos[3], nearest[3], pt[3];
+	RecastToRC( vCenter, pos );
+	const float ext[3] = { 32.0f, 96.0f, 32.0f };
+	dtPolyRef startRef = 0, ref = 0;
+	if ( !RecastFindNearestPoly( m_pQuery, m_pFilter, pos, ext, &startRef, nearest ) )
+		return false;
+	if ( dtStatusFailed( m_pQuery->findRandomPointAroundCircle( startRef, nearest, flRadius, m_pFilter, RecastFrand, &ref, pt ) ) || !ref )
+		return false;
+	if ( pOut )
+		*pOut = RecastFromRC( pt );
+	return true;
+}
+
 //-----------------------------------------------------------------------------
 // Debug draw refresh
 //-----------------------------------------------------------------------------
@@ -764,4 +783,100 @@ CON_COMMAND_F( recast_testpath, "Find a Recast path from the host player to the 
 	NDebugOverlay::Cross3D( tr.endpos, 16.0f, 0, 128, 255, true, flDuration );
 
 	Msg( "[Recast] path: %d points%s\n", path.Count(), bPartial ? " (partial)" : "" );
+}
+
+//-----------------------------------------------------------------------------
+// [SEC-RECAST] NPC pathing test: send every ground NPC to a random navmesh
+// point it can reach, then report how many got there. Works without a
+// player's crosshair, so it can run on a dedicated server.
+//-----------------------------------------------------------------------------
+struct RecastNPCTest_t
+{
+	EHANDLE	hNPC;
+	Vector	vGoal;
+	float	flStartDist;
+};
+static CUtlVector<RecastNPCTest_t> s_RecastNPCTests;
+
+CON_COMMAND_F( recast_npc_test, "Send every ground NPC to a random navmesh point it can reach, 256 to <maxdist> units away (default 1500). Check later with recast_npc_report.", FCVAR_CHEAT )
+{
+	if ( !UTIL_IsCommandIssuedByServerAdmin() )
+		return;
+	if ( !g_RecastNav.IsLoaded() )
+	{
+		Warning( "[Recast] no navmesh loaded\n" );
+		return;
+	}
+	const float flMaxDist = args.ArgC() > 1 ? MAX( 300.0f, (float)atof( args.Arg( 1 ) ) ) : 1500.0f;
+	s_RecastNPCTests.RemoveAll();
+	int nNPCs = 0, nNoGoal = 0;
+	for ( CAI_BaseNPC *pNPC = gEntList.NextEntByClass( (CAI_BaseNPC *)NULL ); pNPC; pNPC = gEntList.NextEntByClass( pNPC ) )
+	{
+		if ( !pNPC->IsAlive() || !( pNPC->CapabilitiesGet() & bits_CAP_MOVE_GROUND ) || pNPC->GetMoveType() == MOVETYPE_NONE )
+			continue;
+		nNPCs++;
+		const Vector vStart = pNPC->GetAbsOrigin();
+		Vector vGoal;
+		bool bFound = false;
+		for ( int nTry = 0; nTry < 40 && !bFound; ++nTry )
+		{
+			if ( !g_RecastNav.RandomPointAround( vStart, flMaxDist, &vGoal ) )
+				break;
+			const float flDist = ( vGoal - vStart ).Length();
+			if ( flDist < 256.0f || flDist > flMaxDist )
+				continue;
+			CUtlVector<Vector> path;
+			bool bPartial = true;
+			bFound = g_RecastNav.FindPath( vStart, vGoal, path, &bPartial ) && !bPartial;
+		}
+		if ( !bFound )
+		{
+			nNoGoal++;
+			continue;
+		}
+		pNPC->m_vecLastPosition = vGoal;
+		if ( pNPC->m_hCine != NULL )
+			pNPC->ExitScriptedSequence();
+		pNPC->SetSchedule( SCHED_FORCED_GO_RUN );
+		pNPC->m_flMoveWaitFinished = gpGlobals->curtime;
+
+		RecastNPCTest_t &t = s_RecastNPCTests[ s_RecastNPCTests.AddToTail() ];
+		t.hNPC = pNPC;
+		t.vGoal = vGoal;
+		t.flStartDist = ( vGoal - vStart ).Length();
+	}
+	Msg( "[Recast] npc test: %d ground NPCs, %d sent, %d without a reachable goal\n", nNPCs, s_RecastNPCTests.Count(), nNoGoal );
+}
+
+CON_COMMAND_F( recast_npc_report, "Report how many NPCs sent by recast_npc_test reached their goal. 'recast_npc_report all' lists each NPC.", FCVAR_CHEAT )
+{
+	if ( !UTIL_IsCommandIssuedByServerAdmin() )
+		return;
+	const bool bAll = args.ArgC() > 1 && !V_stricmp( args.Arg( 1 ), "all" );
+	int nReached = 0, nGone = 0, nCloser = 0;
+	float flMoved = 0.0f;
+	for ( int i = 0; i < s_RecastNPCTests.Count(); ++i )
+	{
+		const RecastNPCTest_t &t = s_RecastNPCTests[i];
+		CAI_BaseNPC *pNPC = dynamic_cast<CAI_BaseNPC *>( t.hNPC.Get() );
+		if ( !pNPC || !pNPC->IsAlive() )
+		{
+			nGone++;
+			continue;
+		}
+		const float flDist = ( t.vGoal - pNPC->GetAbsOrigin() ).Length2D();
+		const bool bReached = flDist < 72.0f && fabsf( t.vGoal.z - pNPC->GetAbsOrigin().z ) < 72.0f;
+		nReached += bReached;
+		nCloser += ( !bReached && flDist < t.flStartDist * 0.5f );
+		flMoved += MAX( 0.0f, t.flStartDist - flDist );
+		if ( bAll )
+		{
+			const CAI_Schedule *pSched = pNPC->GetCurSchedule();
+			Msg( "  %-20s #%-4d %s  left %6.0f of %6.0f  schedule %s\n", pNPC->GetClassname(), pNPC->entindex(),
+				bReached ? "REACHED" : "      -", flDist, t.flStartDist, pSched ? pSched->GetName() : "none" );
+		}
+	}
+	const int nAlive = s_RecastNPCTests.Count() - nGone;
+	Msg( "[Recast] npc report: %d/%d reached, %d more than halfway, %d gone, average progress %.0f units\n",
+		nReached, nAlive, nCloser, nGone, nAlive ? flMoved / nAlive : 0.0f );
 }

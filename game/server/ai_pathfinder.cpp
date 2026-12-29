@@ -1447,6 +1447,27 @@ AI_Waypoint_t *CAI_Pathfinder::BuildRecastRoute( const Vector &vStart, const Vec
 	return pFirst;
 }
 
+// [SEC-RECAST] Route counters for comparing node-graph and Recast routing (ai_route_stats).
+static struct AIRouteStats_t
+{
+	int local, localOk, recast, recastOk, node, nodeOk, total, totalOk;
+} s_RouteStats;
+
+CON_COMMAND( ai_route_stats, "Print how many NPC routes were tried and found by local, node-graph and Recast routing since the last reset. 'ai_route_stats reset' clears them." )
+{
+	if ( !UTIL_IsCommandIssuedByServerAdmin() )
+		return;
+	if ( args.ArgC() > 1 && !V_stricmp( args.Arg( 1 ), "reset" ) )
+	{
+		V_memset( &s_RouteStats, 0, sizeof( s_RouteStats ) );
+		Msg( "ai_route_stats: reset\n" );
+		return;
+	}
+	const AIRouteStats_t &r = s_RouteStats;
+	Msg( "ai_route_stats: routes %d/%d found | local %d/%d | node %d/%d | recast %d/%d (ai_use_recast %d)\n",
+		r.totalOk, r.total, r.localOk, r.local, r.nodeOk, r.node, r.recastOk, r.recast, ai_use_recast.GetInt() );
+}
+
 AI_Waypoint_t *CAI_Pathfinder::BuildRoute( const Vector &vStart, const Vector &vEnd, CBaseEntity *pTarget, float goalTolerance, Navigation_t curNavType, bool bLocalSucceedOnWithinTolerance )
 {
 	int buildFlags = 0;
@@ -1486,6 +1507,8 @@ AI_Waypoint_t *CAI_Pathfinder::BuildRoute( const Vector &vStart, const Vector &v
 		pResult = BuildLocalRoute(vStart, vEnd, pTarget, 
 								  bits_WP_TO_GOAL, NO_NODE, 
 								  buildFlags, goalTolerance);
+		s_RouteStats.local++;
+		s_RouteStats.localOk += ( pResult != NULL );
 	}
 
 	// [SEC-RECAST] ai_use_recast 3: prefer the Recast navmesh over the node graph.
@@ -1495,12 +1518,16 @@ AI_Waypoint_t *CAI_Pathfinder::BuildRoute( const Vector &vStart, const Vector &v
 	if ( !pResult && nRecastMode >= 3 )
 	{
 		pResult = BuildRecastRoute( vStart, vEnd, buildFlags, goalTolerance );
+		s_RouteStats.recast++;
+		s_RouteStats.recastOk += ( pResult != NULL );
 	}
 
 	//  If the fails, try a node route
 	if ( !pResult )
 	{
 		pResult = BuildNodeRoute( vStart, vEnd, buildFlags, goalTolerance );
+		s_RouteStats.node++;
+		s_RouteStats.nodeOk += ( pResult != NULL );
 	}
 
 	// [SEC-RECAST] ai_use_recast 1: only on maps without a node graph;
@@ -1508,7 +1535,12 @@ AI_Waypoint_t *CAI_Pathfinder::BuildRoute( const Vector &vStart, const Vector &v
 	if ( !pResult && ( nRecastMode == 2 || ( nRecastMode == 1 && GetNetwork()->NumNodes() == 0 ) ) )
 	{
 		pResult = BuildRecastRoute( vStart, vEnd, buildFlags, goalTolerance );
+		s_RouteStats.recast++;
+		s_RouteStats.recastOk += ( pResult != NULL );
 	}
+
+	s_RouteStats.total++;
+	s_RouteStats.totalOk += ( pResult != NULL );
 
 	m_bIgnoreStaleLinks = false;
 

@@ -54,6 +54,7 @@ public:
 	// end; *pHit receives the hit position (or end when unobstructed).
 	bool	Raycast( const Vector &vStart, const Vector &vEnd, Vector *pHit = NULL ) const;
 	bool	RandomPoint( Vector *pOut ) const;
+	bool	RandomPointAround( const Vector &vCenter, float flRadius, Vector *pOut ) const;	// connected to the polygon nearest vCenter
 
 	const dtNavMesh			*GetNavMesh() const { return m_pNavMesh; }
 	const RecastBuildParams	&GetBuildParams() const { return m_Params; }
