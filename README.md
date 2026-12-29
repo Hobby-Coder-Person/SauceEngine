@@ -9,11 +9,11 @@ NPC navigation, server monitoring and a set of performance fixes.
 > You may not sell it, or anything built from it.
 
 > **Status: early, tested on a dedicated server.** Everything below builds on
-> Windows (VS2022). A dedicated server with Source SDK 2013 and HL2DM content
-> loads dm_lockdown and dm_overwatch on both physics backends, builds and saves
-> a Recast navmesh, and serves `/metrics`. Jolt passes the same physics test
-> harness as IVP (`vphysics_jolt/tests`). Not yet tried: the game client,
-> single-player HL2 maps with NPCs, vehicles and ragdolls in play, and Linux.
+> Windows (VS2022). A dedicated server loads HL2DM maps and HL2 single-player
+> maps (d1_trainstation_02, d1_canals_01) on both physics backends, builds and
+> saves Recast navmeshes, routes NPCs over them, and serves `/metrics`. Jolt
+> passes the same physics test harness as IVP (`vphysics_jolt/tests`). Not yet
+> tried: the game client, vehicles and ragdolls in play, and Linux.
 
 ---
 
@@ -45,6 +45,10 @@ NPC navigation, server monitoring and a set of performance fixes.
   - `3`: prefer the navmesh
 - Commands and settings: `recast_build`, `recast_save`, `recast_load`,
   `recast_clear`, `recast_testpath`, `recast_debug 0/1/2`, `recast_autobuild`.
+- Testing on a dedicated server (cheats on): `recast_npc_test [maxdist]` sends
+  every ground NPC to a random reachable navmesh point, `recast_npc_report [all]`
+  shows how many arrived, and `ai_route_stats [reset]` counts local, node-graph
+  and Recast routes.
 
 ### Server metrics for Apache HertzBeat / Prometheus
 - The server can serve a `GET /metrics` endpoint in Prometheus text format,
