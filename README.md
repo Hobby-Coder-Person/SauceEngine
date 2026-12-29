@@ -12,8 +12,9 @@ NPC navigation, server monitoring and a set of performance fixes.
 > Windows (VS2022). A dedicated server loads HL2DM maps and HL2 single-player
 > maps (d1_trainstation_02, d1_canals_01) on both physics backends, builds and
 > saves Recast navmeshes, routes NPCs over them, and serves `/metrics`. Jolt
-> passes the same physics test harness as IVP (`vphysics_jolt/tests`). Not yet
-> tried: the game client, vehicles and ragdolls in play, and Linux.
+> passes the same physics test harness as IVP (`vphysics_jolt/tests`). The
+> client runs HL2 maps with shaders compiled from this tree (see Running). Not
+> yet tried: a full play-through, vehicles and ragdolls in play, and Linux.
 
 ---
 
@@ -119,9 +120,29 @@ workload. waf finds it on its own.
 server must be built with the same values.
 
 ### Running
-You need the game content of a game you own (for example Half-Life 2). Copy
-the installed `out/` files next to that content, as you would with upstream
-source-engine.
+You need the game content of a game you own (for example Half-Life 2).
+
+1. Make a game folder: copy `out/hl2_launcher.exe` and `out/bin/` into it, and
+   copy (or hard-link) the `hl2/` and `platform/` folders from your Steam
+   install. Put `out/hl2/bin/client.dll` and `server.dll` in its `hl2/bin/`,
+   and copy `dxsupport*.cfg` from Steam's `Half-Life 2/bin/` into its `bin/`.
+2. **Build the shaders.** Retail HL2 shader files don't match this engine and
+   brush surfaces draw flat white or black with them. Download
+   [ShaderCompile](https://github.com/SCell555/ShaderCompile/releases) and run
+   ```powershell
+   materialsystem\stdshaders\build_sauce_shaders.ps1 -ShaderCompile <path>\ShaderCompile.exe -Out <game>\hl2\custom\sauce_shaders
+   ```
+   (about 30 minutes).
+3. Start it:
+   ```powershell
+   hl2_launcher.exe -game hl2 -windowed -w 1600 -h 900 -novid -dxlevel 95 -console
+   ```
+   `-dxlevel 95` is needed; without it the engine may pick a DirectX 8 path and
+   stop with "unknown shader". Use `map d1_trainstation_01` in the console to
+   start the campaign.
+4. Physics: a `--physics=jolt` build's `vphysics.dll` replaces the IVP one in
+   `bin/`. Keep both and copy the one you want over `bin\vphysics.dll` while
+   the game is closed.
 
 ---
 
