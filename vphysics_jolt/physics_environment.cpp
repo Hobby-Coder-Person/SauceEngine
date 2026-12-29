@@ -953,14 +953,21 @@ void CJoltEnvironment::Simulate( float deltaTime )
 
 	CleanupDeleteList();
 
-	// wake/sleep changes made by game code since the last step (Wake(), new bodies, ...)
-	m_activationListener.DispatchEvents();
-
 	// Trap interrupts and clock changes; don't simulate less than .1 ms (IVP)
 	if ( !( deltaTime <= 1.0f && deltaTime > 0.0001f ) )
 		return;
 	if ( deltaTime > 0.1f )
 		deltaTime = 0.1f;
+
+	// Wake/sleep changes made by game code since the last step (Wake(), new
+	// bodies, ...). Dispatched only when a step really runs: IVP's Wake() only
+	// queued the core (ensure_in_simulation -> wakeup vector) and revived it at
+	// the next PSI, so objects woken while the simulation does not advance
+	// (paused server, dedicated server without clients: frametime == 0 ->
+	// Simulate(0)) never entered the active list or raised ObjectWake.
+	// IsAsleep() follows the Jolt body, i.e. "pending wake" reads as awake,
+	// like IVP's is_in_wakeup_vec check.
+	m_activationListener.DispatchEvents();
 
 	m_bInSimulation = true;
 

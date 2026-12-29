@@ -645,6 +645,46 @@ static const char kSurfaceProps[] =
 	"\t\"gamematerial\"\t\"C\"\n"
 	"}\n";
 
+//------------------------------------------------------------------------
+// 12. Wake() without simulation (dedicated server with no clients calls
+//     Simulate(0) every frame). IVP only queues the wake until the next PSI,
+//     so the active list must stay empty until a real step runs, and the
+//     object must fall asleep again once it is simulated at rest.
+//------------------------------------------------------------------------
+static int Test_WakeWithoutStep()
+{
+	IPhysicsEnvironment *env = MakeEnv();
+	CPhysCollide *floorC = MakeFloorCollide();
+	CPhysCollide *cube = MakeCubeCollide( 8 );
+	if ( !env || !floorC || !cube ) { Report( "12.wake_without_step", false, "setup failed" ); return 0; }
+
+	IPhysicsObject *floor = MakeFloor( env, floorC );
+	IPhysicsObject *box = MakeBox( env, cube, Vector( 0, 0, 8.05f ), 10.0f );
+	box->Sleep();
+	env->Simulate( 0.0f );
+	box->Wake();
+	for ( int i = 0; i < 20; ++i )
+		env->Simulate( 0.0f );
+	const int activeNoStep = env->GetActiveObjectCount();
+	const bool pendingAwake = !box->IsAsleep();
+	Step( env, 1 );
+	const int activeAfterStep = env->GetActiveObjectCount();
+	Step( env, StepsFor( 3.0f ) );
+	const int activeSettled = env->GetActiveObjectCount();
+	const bool asleep = box->IsAsleep();
+
+	const bool ok = activeNoStep == 0 && pendingAwake && activeAfterStep == 1 && activeSettled == 0 && asleep;
+	Report( "12.wake_without_step", ok, "active: after Simulate(0)=%d (expect 0) pendingAwake=%d, after 1 step=%d (expect 1), after 3s=%d (expect 0) asleep=%d",
+		activeNoStep, pendingAwake ? 1 : 0, activeAfterStep, activeSettled, asleep ? 1 : 0 );
+
+	env->DestroyObject( box );
+	env->DestroyObject( floor );
+	g_pPhys->DestroyEnvironment( env );
+	g_pColl->DestroyCollide( cube );
+	g_pColl->DestroyCollide( floorC );
+	return 1;
+}
+
 static bool Startup()
 {
 	HMODULE hVstd = LoadLibraryA( "vstdlib.dll" );
@@ -717,6 +757,7 @@ int main( int argc, char **argv )
 	RunGuarded( "8.teardown", Test_Teardown );
 	RunGuarded( "10.cw_soup_floor", Test_DispSoupFloor );
 	RunGuarded( "11.cw_vmesh_floor", Test_DispVirtualMeshFloor );
+	RunGuarded( "12.wake_without_step", Test_WakeWithoutStep );
 	RunGuarded( "9.shutdown", DoShutdown );
 
 	printf( "SUMMARY: pass=%d fail=%d crash=%d\n", g_nPass, g_nFail, g_nCrash );
