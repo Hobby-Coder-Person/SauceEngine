@@ -104,9 +104,9 @@ static void AppendLabelValue( CUtlBuffer &buf, const char *pValue )
 	{
 		switch ( *p )
 		{
-		case '\\': buf.Put( "\\\\", 2 ); break;
-		case '"':  buf.Put( "\\\"", 2 ); break;
-		case '\n': buf.Put( "\\n", 2 ); break;
+		case '\\': buf.Put( "\\\\", sizeof( "\\\\" ) - 1 ); break;
+		case '"':  buf.Put( "\\\"", sizeof( "\\\"" ) - 1 ); break;
+		case '\n': buf.Put( "\\n", sizeof( "\\n" ) - 1 ); break;
 		case '\r': break;
 		default:   buf.PutChar( *p ); break;
 		}
@@ -570,13 +570,13 @@ void CMetricsServer::RebuildBodyIfStale()
 	const char *pVersion = GetSteamInfIDVersionInfo().szVersionString;
 
 	AppendF( b, "# HELP srcds_info Static server information, value is always 1.\n# TYPE srcds_info gauge\n" );
-	b.Put( "srcds_info{map=\"", 15 );
+	b.Put( "srcds_info{map=\"", sizeof( "srcds_info{map=\"" ) - 1 );
 	AppendLabelValue( b, pMap );
-	b.Put( "\",hostname=\"", 12 );
+	b.Put( "\",hostname=\"", sizeof( "\",hostname=\"" ) - 1 );
 	AppendLabelValue( b, pHostname );
-	b.Put( "\",version=\"", 11 );
+	b.Put( "\",version=\"", sizeof( "\",version=\"" ) - 1 );
 	AppendLabelValue( b, pVersion );
-	b.Put( "\"} 1\n", 5 );
+	b.Put( "\"} 1\n", sizeof( "\"} 1\n" ) - 1 );
 }
 
 void CMetricsServer::RunFrame()
