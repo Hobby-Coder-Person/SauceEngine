@@ -8,8 +8,12 @@ NPC navigation, server monitoring and a set of performance fixes.
 > **Not for commercial use.** The engine code comes from Valve's leaked source.
 > You may not sell it, or anything built from it.
 
-> **Status: work in progress.** The additions below are being written and
-> brought up now. Check each section for what is finished.
+> **Status: early, tested on a dedicated server.** Everything below builds on
+> Windows (VS2022). A dedicated server with Source SDK 2013 and HL2DM content
+> loads dm_lockdown and dm_overwatch on both physics backends, builds and saves
+> a Recast navmesh, and serves `/metrics`. Jolt passes the same physics test
+> harness as IVP (`vphysics_jolt/tests`). Not yet tried: the game client,
+> single-player HL2 maps with NPCs, vehicles and ragdolls in play, and Linux.
 
 ---
 
